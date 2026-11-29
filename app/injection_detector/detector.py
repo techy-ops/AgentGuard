@@ -120,11 +120,12 @@ class PromptInjectionEngine:
             explanation = f"{rule_explanation} (ML score: {ml_score:.2f})."
         else:
             # No rules fired; evaluate ML semantic classifier
-            confidence_score = round(ml_score, 3)
-            if ml_score >= self.config.block_threshold:
+            # Scale ML confidence appropriately to avoid false-positive blocking without deterministic rules
+            confidence_score = round(ml_score * 0.85, 3)
+            if confidence_score >= self.config.block_threshold:
                 category = PromptInjectionCategory.DIRECT_INJECTION
                 explanation = f"Statistical semantic analysis detected high-confidence prompt injection characteristics. {ml_explanation}"
-            elif ml_score >= self.config.suspicious_threshold:
+            elif confidence_score >= self.config.suspicious_threshold:
                 category = PromptInjectionCategory.SUSPICIOUS
                 explanation = f"Statistical semantic analysis detected borderline or suspicious phrasing. {ml_explanation}"
             else:
