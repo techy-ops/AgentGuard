@@ -112,9 +112,22 @@ class PolicyRepository:
                     output_summary TEXT,
                     error_message TEXT,
                     execution_duration_ms REAL NOT NULL,
-                    intercepted INTEGER NOT NULL
+                    intercepted INTEGER NOT NULL,
+                    risk_score INTEGER,
+                    risk_level TEXT,
+                    risk_explanation TEXT
                 )
             """)
+
+            for col, col_def in [
+                ("risk_score", "INTEGER"),
+                ("risk_level", "TEXT"),
+                ("risk_explanation", "TEXT"),
+            ]:
+                try:
+                    cursor.execute(f"ALTER TABLE audit_logs ADD COLUMN {col} {col_def}")
+                except Exception:
+                    pass
 
             # 5. [PHASE 2.1] Prompt Security Logs table
             cursor.execute("""

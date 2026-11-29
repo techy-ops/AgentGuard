@@ -59,3 +59,6 @@ class AuditLogRecord(BaseModel):
     error_message: Optional[str] = None
     execution_duration_ms: float
     intercepted: bool = True
+    risk_score: Optional[int] = Field(default=None, description="Calculated contextual risk score (0-100).")
+    risk_level: Optional[str] = Field(default=None, description="Categorical risk level: LOW, MEDIUM, HIGH, CRITICAL.")
+    risk_explanation: Optional[str] = Field(default=None, description="Summary explanation of the risk assessment.")
