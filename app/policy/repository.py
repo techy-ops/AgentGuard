@@ -115,6 +115,25 @@ class PolicyRepository:
                 )
             """)
 
+            # 5. [PHASE 2.1] Prompt Security Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS prompt_security_logs (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT,
+                    prompt TEXT NOT NULL,
+                    threat_detected INTEGER NOT NULL,
+                    is_suspicious INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    confidence_score REAL NOT NULL,
+                    rule_score REAL NOT NULL,
+                    ml_score REAL NOT NULL,
+                    explanation TEXT NOT NULL,
+                    matched_rules_json TEXT,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
