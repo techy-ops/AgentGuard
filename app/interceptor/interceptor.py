@@ -113,10 +113,25 @@ class SecurityInterceptor:
             context.arguments,
         )
 
-        # 1. Run sensitive data detection before execution
+        # Contextual Risk Scoring Assessment (Phase 2.4)
         from app.config import settings
-        from app.sensitive_detector.detector import sensitive_detector
         from app.policy.repository import get_repository
+        from app.risk_engine.engine import risk_engine
+
+        risk_assessment = None
+        if getattr(settings, "risk_engine_enabled", True):
+            try:
+                risk_assessment = risk_engine.assess(context)
+                get_repository().save_risk_assessment(risk_assessment)
+            except Exception as r_exc:
+                logger.error("Failed to compute/save contextual risk assessment: %s", r_exc)
+
+        curr_risk_score = risk_assessment.risk_score if risk_assessment else None
+        curr_risk_level = risk_assessment.risk_level.value if risk_assessment else None
+        curr_risk_explanation = risk_assessment.explanation if risk_assessment else None
+
+        # 1. Run sensitive data detection before execution
+        from app.sensitive_detector.detector import sensitive_detector
 
         if getattr(settings, "sensitive_data_detection_enabled", True):
             detection_result = sensitive_detector.scan_arguments(context.arguments)
@@ -142,6 +157,9 @@ class SecurityInterceptor:
                     execution_status="BLOCKED",
                     error_message="Sensitive data detection blocked tool execution.",
                     execution_duration_ms=elapsed_ms,
+                    risk_score=curr_risk_score,
+                    risk_level=curr_risk_level,
+                    risk_explanation=curr_risk_explanation,
                 ))
                 get_repository().save_sensitive_log(detection_result, context)
                 return json.dumps({
@@ -199,7 +217,10 @@ class SecurityInterceptor:
                 decision_reason=f"Policy evaluation failure: {str(eval_exc)}",
                 execution_status="ERROR",
                 error_message=str(eval_exc),
-                execution_duration_ms=elapsed_ms
+                execution_duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                risk_explanation=curr_risk_explanation,
             ))
             return json.dumps({
                 "status": "error",
@@ -229,7 +250,10 @@ class SecurityInterceptor:
                 decision_reason=decision.reason,
                 execution_status="BLOCKED",
                 error_message=decision.reason,
-                execution_duration_ms=elapsed_ms
+                execution_duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                risk_explanation=curr_risk_explanation,
             ))
             return json.dumps({
                 "status": "blocked",
@@ -281,7 +305,10 @@ class SecurityInterceptor:
                 decision_reason=decision.reason,
                 execution_status="PENDING_APPROVAL",
                 output_summary=f"Approval pending ID: {approval_id}",
-                execution_duration_ms=elapsed_ms
+                execution_duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                risk_explanation=curr_risk_explanation,
             ))
 
             return json.dumps({

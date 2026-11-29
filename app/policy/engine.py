@@ -103,7 +103,37 @@ class PolicyEngine(BasePolicy):
                 reason=matching_policy.reason,
             )
 
-        # 4. Default Allow
+        # 4. Contextual Risk Assessment (Phase 2.4)
+        from app.config import settings
+        from app.risk_engine.engine import risk_engine
+        if getattr(settings, "risk_engine_enabled", True):
+            risk_assessment = risk_engine.assess(context)
+            if risk_assessment.decision == "BLOCK":
+                logger.warning(
+                    "POLICY DECISION [BLOCK: CONTEXTUAL_RISK] | agent='%s' | tool='%s' | score=%d/100 | reason='%s'",
+                    context.agent_id,
+                    context.tool_name,
+                    risk_assessment.risk_score,
+                    risk_assessment.explanation,
+                )
+                return InterceptionDecision(
+                    status=InterceptionStatus.BLOCK,
+                    reason=f"Contextual risk score {risk_assessment.risk_score}/100 ({risk_assessment.risk_level.value}) exceeded critical threshold: {risk_assessment.explanation}",
+                )
+            elif risk_assessment.decision == "REQUIRE_APPROVAL":
+                logger.info(
+                    "POLICY DECISION [REQUIRE_APPROVAL: CONTEXTUAL_RISK] | agent='%s' | tool='%s' | score=%d/100 | reason='%s'",
+                    context.agent_id,
+                    context.tool_name,
+                    risk_assessment.risk_score,
+                    risk_assessment.explanation,
+                )
+                return InterceptionDecision(
+                    status=InterceptionStatus.REQUIRE_APPROVAL,
+                    reason=f"Contextual risk score {risk_assessment.risk_score}/100 ({risk_assessment.risk_level.value}) mandates human approval: {risk_assessment.explanation}",
+                )
+
+        # 5. Default Allow
         reason = matching_policy.reason if matching_policy else "Authorized by default security policy."
         logger.info(
             "POLICY DECISION [ALLOW] | agent='%s' | tool='%s'",

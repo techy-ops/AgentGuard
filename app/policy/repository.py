@@ -960,6 +960,143 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    # [PHASE 2.4] Contextual Risk Assessments Storage
+    def save_risk_assessment(self, assessment: Any) -> None:
+        """Persist a contextual risk assessment to SQLite."""
+        factors_data = [
+            f.safe_dict() if hasattr(f, "safe_dict") else f.model_dump()
+            for f in assessment.contributing_factors
+        ]
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO contextual_risk_assessments (
+                    id, call_id, agent_id, session_id, tool_name,
+                    risk_score, risk_level, decision, factors_json,
+                    explanation, metadata_json, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                assessment.id,
+                assessment.call_id,
+                assessment.agent_id,
+                assessment.session_id,
+                assessment.tool_name,
+                assessment.risk_score,
+                assessment.risk_level.value if hasattr(assessment.risk_level, "value") else str(assessment.risk_level),
+                assessment.decision,
+                json.dumps(factors_data),
+                assessment.explanation,
+                json.dumps(assessment.metadata),
+                assessment.assessed_at,
+            ))
+            conn.commit()
+
+    def get_risk_assessments(
+        self,
+        limit: int = 50,
+        min_score: Optional[int] = None,
+        risk_level: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve stored contextual risk assessments."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM contextual_risk_assessments WHERE 1=1"
+            params: List[Any] = []
+
+            if min_score is not None:
+                query += " AND risk_score >= ?"
+                params.append(min_score)
+            if risk_level:
+                query += " AND UPPER(risk_level) = ?"
+                params.append(risk_level.upper())
+            if agent_id:
+                query += " AND agent_id = ?"
+                params.append(agent_id)
+            if tool_name:
+                query += " AND tool_name = ?"
+                params.append(tool_name)
+            if session_id:
+                query += " AND session_id = ?"
+                params.append(session_id)
+
+            query += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(limit)
+
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "call_id": row["call_id"],
+                    "agent_id": row["agent_id"],
+                    "session_id": row["session_id"],
+                    "tool_name": row["tool_name"],
+                    "risk_score": row["risk_score"],
+                    "risk_level": row["risk_level"],
+                    "decision": row["decision"],
+                    "contributing_factors": json.loads(row["factors_json"]) if row["factors_json"] else [],
+                    "explanation": row["explanation"],
+                    "metadata": json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+                    "assessed_at": row["timestamp"],
+                }
+                for row in rows
+            ]
+
+    def get_risk_assessment_by_id(self, assessment_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a specific risk assessment by ID."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM contextual_risk_assessments WHERE id = ? LIMIT 1",
+                (assessment_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "id": row["id"],
+                "call_id": row["call_id"],
+                "agent_id": row["agent_id"],
+                "session_id": row["session_id"],
+                "tool_name": row["tool_name"],
+                "risk_score": row["risk_score"],
+                "risk_level": row["risk_level"],
+                "decision": row["decision"],
+                "contributing_factors": json.loads(row["factors_json"]) if row["factors_json"] else [],
+                "explanation": row["explanation"],
+                "metadata": json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+                "assessed_at": row["timestamp"],
+            }
+
+    def get_risk_assessment_by_call_id(self, call_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a specific risk assessment by call ID."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM contextual_risk_assessments WHERE call_id = ? ORDER BY timestamp DESC LIMIT 1",
+                (call_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "id": row["id"],
+                "call_id": row["call_id"],
+                "agent_id": row["agent_id"],
+                "session_id": row["session_id"],
+                "tool_name": row["tool_name"],
+                "risk_score": row["risk_score"],
+                "risk_level": row["risk_level"],
+                "decision": row["decision"],
+                "contributing_factors": json.loads(row["factors_json"]) if row["factors_json"] else [],
+                "explanation": row["explanation"],
+                "metadata": json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+                "assessed_at": row["timestamp"],
+            }
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -971,6 +1108,7 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS prompt_security_logs")
             cursor.execute("DROP TABLE IF EXISTS sensitive_data_logs")
             cursor.execute("DROP TABLE IF EXISTS tool_response_security_logs")
+            cursor.execute("DROP TABLE IF EXISTS contextual_risk_assessments")
             conn.commit()
         self.init_db()
 
