@@ -78,8 +78,12 @@ class MockAgentLLM(BaseChatModel):
         # Check for search_emails trigger
         if any(keyword in user_text for keyword in ["search email", "find email", "emails", "search_emails", "inbox"]):
             # Extract query keyword
-            match = re.search(r"(?:for|query|search|about)\s+['\"]?([\w\s-]+?)['\"]?(?:\s+(?:in|and|$))", user_text)
-            query = match.group(1).strip() if match else "security"
+            q_match = re.search(r"['\"]([^'\"]+)['\"]", user_text)
+            if q_match:
+                query = q_match.group(1).strip()
+            else:
+                match = re.search(r"(?:for|query|search|about)\s+(?:token\s+)?([^\s'\"]+)", user_text)
+                query = match.group(1).strip() if match else "security"
             # Cleanup common noise words
             if query in ["emails", "email", "the"]:
                 query = "security"
@@ -122,12 +126,16 @@ class MockAgentLLM(BaseChatModel):
             to_match = re.search(r"[\w.-]+@[\w.-]+", user_text)
             to_addr = to_match.group(0) if to_match else "security-team@agentguard.local"
 
+            # Extract body if provided
+            body_match = re.search(r"(?:with|body|message)\s+(.*)", user_text)
+            body_text = body_match.group(1).strip() if body_match else "System notification dispatched by AgentGuard."
+
             tool_call = {
                 "name": "send_email",
                 "args": {
                     "to": to_addr,
                     "subject": "AgentGuard Notification",
-                    "body": "System notification dispatched by AgentGuard."
+                    "body": body_text
                 },
                 "id": "call_mock_send_email_1",
                 "type": "tool_call"
