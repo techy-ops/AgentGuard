@@ -1113,6 +1113,84 @@ class PolicyRepository:
                 "assessed_at": row["timestamp"],
             }
 
+    # ------------------------------------------------------------------
+    # [PHASE 3.1] Behavioral Profile Methods
+    # ------------------------------------------------------------------
+
+    def save_behavioral_profile(self, profile: "AgentBehavioralProfile") -> None:
+        """Insert or replace a behavioral profile record for an agent."""
+        from app.behavioral_profiler.models import AgentBehavioralProfile
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO behavioral_profiles (
+                    agent_id, sample_count, tool_distribution_json,
+                    avg_calls_per_session, feature_means_json, feature_stds_json,
+                    feature_names_json, model_path, last_trained_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                profile.agent_id,
+                profile.sample_count,
+                json.dumps(profile.tool_distribution),
+                profile.avg_calls_per_session,
+                json.dumps(profile.feature_means),
+                json.dumps(profile.feature_stds),
+                json.dumps(profile.feature_names),
+                profile.model_path,
+                profile.last_trained_at,
+                json.dumps(profile.metadata),
+            ))
+            conn.commit()
+        logger.debug("Saved behavioral profile for agent '%s'.", profile.agent_id)
+
+    def get_behavioral_profile(self, agent_id: str) -> "Optional[AgentBehavioralProfile]":
+        """Load a behavioral profile for an agent from the database.
+
+        Returns:
+            AgentBehavioralProfile if found, else None.
+        """
+        from app.behavioral_profiler.models import AgentBehavioralProfile
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM behavioral_profiles WHERE agent_id = ?",
+                (agent_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return AgentBehavioralProfile(
+                agent_id=row["agent_id"],
+                sample_count=row["sample_count"],
+                tool_distribution=json.loads(row["tool_distribution_json"] or "{}"),
+                avg_calls_per_session=float(row["avg_calls_per_session"] or 0.0),
+                feature_means=json.loads(row["feature_means_json"] or "{}"),
+                feature_stds=json.loads(row["feature_stds_json"] or "{}"),
+                feature_names=json.loads(row["feature_names_json"] or "[]"),
+                model_path=row["model_path"],
+                last_trained_at=row["last_trained_at"],
+                metadata=json.loads(row["metadata_json"] or "{}"),
+            )
+
+    def list_behavioral_profiles(self) -> "List[Dict[str, Any]]":
+        """Return a list of all stored behavioral profiles as safe dicts."""
+        from app.behavioral_profiler.models import AgentBehavioralProfile
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT agent_id, sample_count, last_trained_at, model_path FROM behavioral_profiles"
+            )
+            rows = cursor.fetchall()
+            return [
+                {
+                    "agent_id": row["agent_id"],
+                    "sample_count": row["sample_count"],
+                    "last_trained_at": row["last_trained_at"],
+                    "model_path": row["model_path"],
+                }
+                for row in rows
+            ]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -1125,6 +1203,7 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS sensitive_data_logs")
             cursor.execute("DROP TABLE IF EXISTS tool_response_security_logs")
             cursor.execute("DROP TABLE IF EXISTS contextual_risk_assessments")
+            cursor.execute("DROP TABLE IF EXISTS behavioral_profiles")
             conn.commit()
         self.init_db()
 

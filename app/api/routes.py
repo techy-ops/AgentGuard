@@ -871,4 +871,137 @@ async def health_check():
         "risk_engine_active": getattr(settings, "risk_engine_enabled", True),
         "risk_score_block_threshold": getattr(settings, "risk_block_threshold", 85),
         "risk_score_approval_threshold": getattr(settings, "risk_approval_threshold", 60),
+        "behavioral_profiling_active": getattr(settings, "behavioral_profiling_enabled", True),
+        "behavioral_min_training_samples": getattr(settings, "behavioral_min_training_samples", 10),
+        "behavioral_anomaly_threshold": getattr(settings, "behavioral_anomaly_threshold", -0.5),
+    }
+
+
+# ===========================================================================
+# [PHASE 3.1] Agent Behavioral DNA Endpoints
+# ===========================================================================
+
+@router.post(
+    "/agent/behavioral/train/{agent_id}",
+    summary="Train behavioral model for agent",
+    tags=["Phase 3.1 – Behavioral Profiling"],
+)
+async def train_behavioral_model(agent_id: str):
+    """Trigger behavioral profile training from the agent's audit log history."""
+    from app.behavioral_profiler.profiler import agent_profiler
+
+    profile = agent_profiler.update_profile(agent_id)
+    if profile is None:
+        min_s = getattr(settings, "behavioral_min_training_samples", 10)
+        return {
+            "status": "cold_start",
+            "agent_id": agent_id,
+            "message": f"Insufficient training data. Need at least {min_s} audit records.",
+        }
+    return {
+        "status": "trained",
+        "agent_id": agent_id,
+        "sample_count": profile.sample_count,
+        "last_trained_at": profile.last_trained_at,
+        "tool_distribution": profile.tool_distribution,
+        "model_path": profile.model_path,
+    }
+
+
+@router.get(
+    "/agent/behavioral/profiles",
+    summary="List all behavioral profiles",
+    tags=["Phase 3.1 – Behavioral Profiling"],
+)
+async def list_behavioral_profiles():
+    """Return all stored agent behavioral profiles with key metadata."""
+    from app.behavioral_profiler.profiler import agent_profiler
+    profiles = agent_profiler.list_profiles()
+    return {"profiles": profiles, "total": len(profiles)}
+
+
+@router.get(
+    "/agent/behavioral/profiles/{agent_id}",
+    summary="Get behavioral profile for a specific agent",
+    tags=["Phase 3.1 – Behavioral Profiling"],
+)
+async def get_behavioral_profile(agent_id: str):
+    """Return the full behavioral profile and status for a given agent."""
+    from app.behavioral_profiler.profiler import agent_profiler
+    status = agent_profiler.get_profile_status(agent_id)
+    profile = agent_profiler.get_profile(agent_id)
+    return {
+        "status": status,
+        "profile": profile.safe_dict() if profile else None,
+    }
+
+
+@router.post(
+    "/agent/behavioral/analyze",
+    summary="On-demand behavioral anomaly analysis",
+    tags=["Phase 3.1 – Behavioral Profiling"],
+)
+async def analyze_behavioral_anomaly(request: dict):
+    """Run real-time behavioral anomaly detection on a hypothetical tool call.
+
+    Request body:
+        agent_id: Agent identity (string)
+        tool_name: MCP tool being called
+        arguments: Tool arguments dict
+    """
+    from app.behavioral_profiler.profiler import agent_profiler
+    from app.interceptor.models import ToolCallContext
+    import uuid
+
+    agent_id = request.get("agent_id", "agentguard-agent")
+    tool_name = request.get("tool_name", "search_emails")
+    arguments = request.get("arguments", {})
+
+    context = ToolCallContext(
+        call_id=f"call-{uuid.uuid4().hex[:8]}",
+        agent_id=agent_id,
+        session_id=f"sess-{uuid.uuid4().hex[:6]}",
+        tool_name=tool_name,
+        arguments=arguments,
+    )
+
+    result = agent_profiler.analyze(agent_id=agent_id, context=context)
+    return {
+        "agent_id": result.agent_id,
+        "is_anomaly": result.is_anomaly,
+        "is_cold_start": result.is_cold_start,
+        "severity": result.severity.value,
+        "anomaly_score": result.anomaly_score,
+        "normalized_score": result.normalized_score,
+        "explanation": result.explanation,
+        "findings_count": len(result.findings),
+        "findings": [
+            {
+                "feature_name": f.feature_name,
+                "observed_value": f.observed_value,
+                "expected_range": list(f.expected_range),
+                "deviation_score": f.deviation_score,
+                "explanation": f.explanation,
+            }
+            for f in result.findings
+        ],
+        "profile_sample_count": result.profile_sample_count,
+        "assessed_at": result.assessed_at,
+    }
+
+
+@router.get(
+    "/agent/behavioral/config",
+    summary="Get behavioral profiling configuration",
+    tags=["Phase 3.1 – Behavioral Profiling"],
+)
+async def get_behavioral_config():
+    """Return current behavioral profiling thresholds and configuration."""
+    return {
+        "enabled": getattr(settings, "behavioral_profiling_enabled", True),
+        "min_training_samples": getattr(settings, "behavioral_min_training_samples", 10),
+        "anomaly_threshold": getattr(settings, "behavioral_anomaly_threshold", -0.5),
+        "contamination": getattr(settings, "behavioral_contamination", 0.1),
+        "model_persistence_path": getattr(settings, "behavioral_model_persistence_path", "behavioral_models"),
+        "risk_score_weight": getattr(settings, "behavioral_risk_score_weight", 25),
     }
