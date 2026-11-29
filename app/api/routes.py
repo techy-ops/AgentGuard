@@ -749,6 +749,92 @@ async def get_response_security_config():
     }
 
 
+# [PHASE 2.4] Contextual Risk Scoring Endpoints
+@router.post(
+    "/agent/security/evaluate-risk",
+    response_model=Dict[str, Any],
+    summary="Evaluate Contextual Risk",
+    description="Calculate contextual risk score (0-100), categorical risk level, decision, and factor breakdown."
+)
+async def evaluate_risk(payload: RiskEvaluationRequest):
+    """Assess risk score for a proposed tool execution."""
+    from app.interceptor.models import ToolCallContext
+    import uuid
+    ctx = ToolCallContext(
+        call_id=f"eval-{uuid.uuid4().hex[:12]}",
+        agent_id=payload.agent_id or "agentguard-agent",
+        session_id=payload.session_id or f"sess-{uuid.uuid4().hex[:8]}",
+        tool_name=payload.tool_name,
+        arguments=payload.arguments,
+        security_context=payload.security_context,
+    )
+    assessment = risk_engine.assess(ctx, response_text=payload.response_text)
+    get_repository().save_risk_assessment(assessment)
+    return assessment.safe_dict()
+
+
+@router.get(
+    "/agent/security/risk-assessments",
+    response_model=List[Dict[str, Any]],
+    summary="List Contextual Risk Assessments",
+    description="Retrieve historical contextual risk evaluations with optional filters."
+)
+async def get_risk_assessments(
+    limit: int = Query(50, ge=1, le=500),
+    min_score: Optional[int] = Query(None, ge=0, le=100, description="Minimum risk score"),
+    risk_level: Optional[str] = Query(None, description="Filter by risk level: LOW, MEDIUM, HIGH, CRITICAL"),
+    agent_id: Optional[str] = Query(None, description="Filter by agent ID"),
+    tool_name: Optional[str] = Query(None, description="Filter by tool name"),
+    session_id: Optional[str] = Query(None, description="Filter by session ID"),
+):
+    """Retrieve historical contextual risk records."""
+    return get_repository().get_risk_assessments(
+        limit=limit,
+        min_score=min_score,
+        risk_level=risk_level,
+        agent_id=agent_id,
+        tool_name=tool_name,
+        session_id=session_id,
+    )
+
+
+@router.get(
+    "/agent/security/risk-assessments/{assessment_id}",
+    response_model=Dict[str, Any],
+    summary="Get Risk Assessment Details",
+    description="Retrieve details for a specific contextual risk evaluation by ID."
+)
+async def get_risk_assessment_by_id(assessment_id: str):
+    """Retrieve single risk assessment by assessment ID or call ID."""
+    assessment = get_repository().get_risk_assessment_by_id(assessment_id)
+    if not assessment:
+        assessment = get_repository().get_risk_assessment_by_call_id(assessment_id)
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Risk assessment '{assessment_id}' not found."
+        )
+    return assessment
+
+
+@router.get(
+    "/agent/security/risk-config",
+    summary="Get Risk Engine Configuration",
+    description="Returns active contextual risk thresholds and scoring weights."
+)
+async def get_risk_config():
+    """Retrieve risk engine thresholds and tool baseline weights."""
+    return {
+        "enabled": getattr(settings, "risk_engine_enabled", True),
+        "low_threshold": getattr(settings, "risk_low_threshold", 30),
+        "medium_threshold": getattr(settings, "risk_medium_threshold", 60),
+        "high_threshold": getattr(settings, "risk_high_threshold", 85),
+        "block_threshold": getattr(settings, "risk_block_threshold", 85),
+        "approval_threshold": getattr(settings, "risk_approval_threshold", 60),
+        "tool_sensitivity_weights": risk_engine.config.tool_sensitivity_weights,
+    }
+
+
 @router.get(
     "/health",
     summary="System Health Check",
@@ -782,4 +868,7 @@ async def health_check():
         "response_inspector_active": getattr(settings, "response_inspection_enabled", True),
         "response_inspection_default_action": getattr(settings, "response_inspection_default_action", "sanitize"),
         "response_inspection_block_threshold": getattr(settings, "response_inspection_block_threshold", "high"),
+        "risk_engine_active": getattr(settings, "risk_engine_enabled", True),
+        "risk_score_block_threshold": getattr(settings, "risk_block_threshold", 85),
+        "risk_score_approval_threshold": getattr(settings, "risk_approval_threshold", 60),
     }
