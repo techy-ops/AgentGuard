@@ -109,65 +109,55 @@ class SecurityInterceptor:
             context.arguments,
         )
 
-        # 1. Evaluate policies
-        # 2. Run sensitive data detection before execution
-        detection_result = None
+        # 1. Run sensitive data detection before execution
         from app.config import settings
-        from app.sensitive_detector.detector import SensitiveDataDetector
-        if settings.sensitive_data_detection_enabled:
-            # Scan arguments for sensitive data
-            detector = SensitiveDataDetector()
-            detection_result = detector.scan_arguments(context.arguments)
-            # Determine severity thresholds
-            severity_map = {"low": 1, "medium": 2, "high": 3}
-            block_sev = severity_map.get(settings.sensitive_data_block_threshold.lower(), 3)
-            alert_sev = severity_map.get(settings.sensitive_data_alert_threshold.lower(), 2)
-            max_match_sev = max((severity_map.get(m.severity.value, 1) for m in detection_result.matches), default=0)
-            if detection_result.threat_detected and max_match_sev >= block_sev:
-                # Block execution due to sensitive data detection
+        from app.sensitive_detector.detector import sensitive_detector
+        from app.policy.repository import get_repository
+
+        if getattr(settings, "sensitive_data_detection_enabled", True):
+            detection_result = sensitive_detector.scan_arguments(context.arguments)
+            if detection_result.threat_detected:
                 elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 logger.warning(
-                    "INTERCEPTION [SENSITIVE_DATA_BLOCK] | call_id=%s | tool=%s | severity=%s",
+                    "INTERCEPTION [SENSITIVE_DATA_BLOCK] | call_id=%s | tool=%s | max_sev=%s | reason=%s",
                     context.call_id,
                     context.tool_name,
-                    max_match_sev,
+                    detection_result.overall_severity.value if detection_result.overall_severity else "high",
+                    detection_result.explanation,
                 )
-                # Record audit (reuse audit_store)
+                safe_args = sensitive_detector.mask_arguments(context.arguments)
                 audit_store.record(AuditLogRecord(
                     call_id=context.call_id,
                     agent_id=context.agent_id,
                     session_id=context.session_id,
                     tool_name=context.tool_name,
-                    arguments=context.arguments,
+                    arguments=safe_args,
                     timestamp=context.timestamp,
                     decision=InterceptionStatus.BLOCK,
-                    decision_reason="Sensitive data detected; blocked by policy.",
+                    decision_reason=f"Blocked by sensitive data policy: {detection_result.explanation}",
                     execution_status="BLOCKED",
-                    error_message="Sensitive data detection blocked execution.",
+                    error_message="Sensitive data detection blocked tool execution.",
                     execution_duration_ms=elapsed_ms,
                 ))
-                # Persist sensitive data log
-                from app.policy.repository import get_repository
                 get_repository().save_sensitive_log(detection_result, context)
                 return json.dumps({
                     "status": "blocked",
                     "error": "SENSITIVE_DATA_DETECTED",
-                    "reason": "Sensitive data detected and blocked.",
+                    "reason": detection_result.explanation or "Sensitive data detected in tool arguments.",
                     "call_id": context.call_id,
                     "tool_name": context.tool_name,
-                    "matches": [m.dict() for m in detection_result.matches],
+                    "matches": [m.safe_dict() for m in detection_result.matches],
                 }, indent=2)
-            elif detection_result.threat_detected and max_match_sev >= alert_sev:
-                # Add warning info but continue execution
+            elif detection_result.is_suspicious:
                 logger.info(
-                    "INTERCEPTION [SENSITIVE_DATA_ALERT] | call_id=%s | tool=%s | severity=%s",
+                    "INTERCEPTION [SENSITIVE_DATA_ALERT] | call_id=%s | tool=%s | matches=%d",
                     context.call_id,
                     context.tool_name,
-                    max_match_sev,
+                    len(detection_result.matches),
                 )
-                # Persist log (non-blocking)
-                from app.policy.repository import get_repository
                 get_repository().save_sensitive_log(detection_result, context)
+
+        # 2. Evaluate policies
 
         decision = InterceptionDecision(
             status=InterceptionStatus.ALLOW,
@@ -311,7 +301,31 @@ class SecurityInterceptor:
             raw_result = executor(context.arguments)
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
-            output_summary = raw_result[:200] + "..." if len(raw_result) > 200 else raw_result
+            # Response sensitive data scanning and redaction
+            final_result = raw_result
+            if getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
+                resp_detection = sensitive_detector.scan_response(raw_result, context.tool_name)
+                if resp_detection.threat_detected:
+                    get_repository().save_sensitive_log(
+                        resp_detection,
+                        context,
+                        location_override=f"response:{context.tool_name}"
+                    )
+                    final_result = sensitive_detector.mask_text(raw_result)
+                    logger.warning(
+                        "INTERCEPTION [SENSITIVE_DATA_REDACTED] | call_id=%s | tool=%s | redacted_items=%d",
+                        context.call_id,
+                        context.tool_name,
+                        len(resp_detection.matches)
+                    )
+                elif resp_detection.is_suspicious:
+                    get_repository().save_sensitive_log(
+                        resp_detection,
+                        context,
+                        location_override=f"response:{context.tool_name}"
+                    )
+
+            output_summary = final_result[:200] + "..." if len(final_result) > 200 else final_result
 
             logger.info(
                 "INTERCEPTION [SUCCESS] | call_id=%s | tool=%s | duration=%.2fms",
@@ -320,12 +334,18 @@ class SecurityInterceptor:
                 elapsed_ms
             )
 
+            safe_arguments = (
+                sensitive_detector.mask_arguments(context.arguments)
+                if getattr(settings, "sensitive_data_detection_enabled", True)
+                else context.arguments
+            )
+
             audit_store.record(AuditLogRecord(
                 call_id=context.call_id,
                 agent_id=context.agent_id,
                 session_id=context.session_id,
                 tool_name=context.tool_name,
-                arguments=context.arguments,
+                arguments=safe_arguments,
                 timestamp=context.timestamp,
                 decision=InterceptionStatus.ALLOW,
                 decision_reason=decision.reason,
@@ -333,7 +353,7 @@ class SecurityInterceptor:
                 output_summary=output_summary,
                 execution_duration_ms=elapsed_ms
             ))
-            return raw_result
+            return final_result
 
         except Exception as exec_exc:
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -413,10 +433,34 @@ class SecurityInterceptor:
         try:
             raw_result = _execute_tool_implementation(approval.tool_name, approval.arguments)
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            output_summary = raw_result[:200] + "..." if len(raw_result) > 200 else raw_result
+
+            final_result = raw_result
+            if getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
+                resp_detection = sensitive_detector.scan_response(raw_result, approval.tool_name)
+                if resp_detection.threat_detected:
+                    repo.save_sensitive_log(
+                        resp_detection,
+                        approval,
+                        location_override=f"response:{approval.tool_name}"
+                    )
+                    final_result = sensitive_detector.mask_text(raw_result)
+                elif resp_detection.is_suspicious:
+                    repo.save_sensitive_log(
+                        resp_detection,
+                        approval,
+                        location_override=f"response:{approval.tool_name}"
+                    )
+
+            output_summary = final_result[:200] + "..." if len(final_result) > 200 else final_result
 
             # Mark approval as EXECUTED in SQLite
             repo.mark_approval_executed(approval_id, output_summary)
+
+            safe_args = (
+                sensitive_detector.mask_arguments(approval.arguments)
+                if getattr(settings, "sensitive_data_detection_enabled", True)
+                else approval.arguments
+            )
 
             # Record audit log
             audit_store.record(AuditLogRecord(
@@ -424,7 +468,7 @@ class SecurityInterceptor:
                 agent_id=approval.agent_id,
                 session_id=approval.session_id,
                 tool_name=approval.tool_name,
-                arguments=approval.arguments,
+                arguments=safe_args,
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 decision=InterceptionStatus.ALLOW,
                 decision_reason=f"Human approved by {approval.reviewer_id}: {approval.review_comment or 'Authorized'}",
@@ -432,7 +476,7 @@ class SecurityInterceptor:
                 output_summary=output_summary,
                 execution_duration_ms=elapsed_ms
             ))
-            return raw_result
+            return final_result
 
         except Exception as exec_exc:
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)

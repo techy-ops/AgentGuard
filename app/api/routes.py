@@ -39,6 +39,11 @@ from app.injection_detector.models import (
     PromptScanRequest,
 )
 from app.injection_detector.detector import injection_engine
+from app.sensitive_detector.detector import sensitive_detector
+from app.sensitive_detector.models import (
+    SensitiveDataResult,
+    DetectionConfig as SensitiveDetectionConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -588,6 +593,76 @@ async def get_prompt_security_logs(
     )
 
 
+class SensitiveScanRequest(BaseModel):
+    """Request payload to scan arbitrary text or tool arguments for sensitive data."""
+    text: Optional[str] = Field(default=None, description="Plain text to inspect")
+    arguments: Optional[Dict[str, Any]] = Field(default=None, description="Tool arguments dictionary to inspect")
+
+
+@router.post(
+    "/agent/security/sensitive-scan",
+    summary="Scan Text or Arguments for Sensitive Data",
+    description="Analyze text or structured arguments for PII, credentials, financial info, and confidential tags."
+)
+async def scan_for_sensitive_data(payload: SensitiveScanRequest):
+    """Scan arbitrary input without executing tools."""
+    if payload.arguments is not None:
+        result = sensitive_detector.scan_arguments(payload.arguments)
+    elif payload.text is not None:
+        matches = sensitive_detector.scan_text(payload.text)
+        sev_rank = {"low": 1, "medium": 2, "high": 3}
+        max_sev = max(matches, key=lambda m: sev_rank[m.severity.value]).severity if matches else None
+        result = SensitiveDataResult(
+            threat_detected=bool(max_sev and max_sev == "high"),
+            is_suspicious=bool(max_sev and max_sev in ("medium", "high")),
+            matches=matches,
+            overall_severity=max_sev,
+            explanation=f"Found {len(matches)} sensitive matches in text." if matches else "No sensitive data found."
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Must provide either 'text' or 'arguments' to scan."
+        )
+    return result.safe_dict()
+
+
+@router.get(
+    "/agent/security/sensitive-logs",
+    summary="Retrieve Sensitive Data Security Logs",
+    description="Query historical sensitive data exposure audit logs (raw values are never returned)."
+)
+async def get_sensitive_data_logs(
+    limit: int = Query(default=50, ge=1, le=500),
+    category: Optional[str] = Query(default=None),
+    tool_name: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+):
+    """List historical sensitive data exposure incidents."""
+    return get_repository().get_sensitive_logs(
+        limit=limit,
+        category=category,
+        tool_name=tool_name,
+        session_id=session_id,
+        severity=severity
+    )
+
+
+@router.get(
+    "/agent/security/sensitive-config",
+    summary="Get Sensitive Data Detection Configuration",
+    description="Returns current detection active state and thresholds."
+)
+async def get_sensitive_detection_config():
+    """Retrieve sensitive data protection configuration."""
+    return {
+        "enabled": getattr(settings, "sensitive_data_detection_enabled", True),
+        "block_threshold": getattr(settings, "sensitive_data_block_threshold", "high"),
+        "alert_threshold": getattr(settings, "sensitive_data_alert_threshold", "medium"),
+    }
+
+
 @router.get(
     "/health",
     summary="System Health Check",
@@ -614,5 +689,8 @@ async def health_check():
         "available_tools": [t.name for t in tools],
         "prompt_injection_detector_active": injection_engine.config.enabled,
         "prompt_injection_block_threshold": injection_engine.config.block_threshold,
-        "ml_classifier_ready": injection_engine.ml_detector._is_trained
+        "ml_classifier_ready": injection_engine.ml_detector._is_trained,
+        "sensitive_data_detector_active": getattr(settings, "sensitive_data_detection_enabled", True),
+        "sensitive_data_block_threshold": getattr(settings, "sensitive_data_block_threshold", "high"),
+        "sensitive_data_alert_threshold": getattr(settings, "sensitive_data_alert_threshold", "medium"),
     }

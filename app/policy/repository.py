@@ -1,6 +1,7 @@
 """Persistent SQLite repository for AgentGuard policies, approvals, and audit records."""
 
 import json
+import uuid
 import sqlite3
 import logging
 from typing import List, Optional, Dict, Any
@@ -130,6 +131,24 @@ class PolicyRepository:
                     ml_score REAL NOT NULL,
                     explanation TEXT NOT NULL,
                     matched_rules_json TEXT,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+
+            # 6. [PHASE 2.2] Sensitive Data Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS sensitive_data_logs (
+                    id TEXT PRIMARY KEY,
+                    call_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT,
+                    tool_name TEXT NOT NULL,
+                    data_type TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    value_hash TEXT NOT NULL,
+                    masked_value TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    explanation TEXT NOT NULL,
                     timestamp TEXT NOT NULL
                 )
             """)
@@ -670,6 +689,118 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    def save_sensitive_log(
+        self,
+        result: Any,
+        context: Any,
+        location_override: Optional[str] = None
+    ) -> List[str]:
+        """Persist detected sensitive data incidents safely (hashing values and redacting data)."""
+        if not result or not getattr(result, "matches", None):
+            return []
+
+        from app.sensitive_detector.detector import sha256_hash, mask_sensitive_value
+
+        record_ids: List[str] = []
+        call_id = getattr(context, "call_id", "unknown")
+        agent_id = getattr(context, "agent_id", "agentguard-agent")
+        session_id = getattr(context, "session_id", None)
+        tool_name = getattr(context, "tool_name", "unknown")
+        now_ts = datetime.now(timezone.utc).isoformat()
+
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            for match in result.matches:
+                rec_id = f"sen-{uuid.uuid4().hex[:12]}"
+                category_val = match.category.value if hasattr(match.category, "value") else str(match.category)
+                sev_val = match.severity.value if hasattr(match.severity, "value") else str(match.severity)
+                loc_val = location_override or match.location or "argument"
+
+                # Ensure we never persist raw secret values: compute hash and safe mask
+                val_hash = match.value_hash or sha256_hash(match.value)
+                masked_val = match.masked_value or mask_sensitive_value(match.value, match.category)
+
+                cursor.execute("""
+                    INSERT INTO sensitive_data_logs (
+                        id, call_id, agent_id, session_id, tool_name,
+                        data_type, location, value_hash, masked_value,
+                        severity, explanation, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    rec_id,
+                    call_id,
+                    agent_id,
+                    session_id,
+                    tool_name,
+                    category_val,
+                    loc_val,
+                    val_hash,
+                    masked_val,
+                    sev_val,
+                    match.explanation,
+                    now_ts
+                ))
+                record_ids.append(rec_id)
+            conn.commit()
+
+        logger.info(
+            "Logged %d sensitive data exposure events for call_id=%s, tool=%s",
+            len(record_ids),
+            call_id,
+            tool_name
+        )
+        return record_ids
+
+    def get_sensitive_logs(
+        self,
+        limit: int = 50,
+        category: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        session_id: Optional[str] = None,
+        severity: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Retrieve historical sensitive data exposure audit records without raw secrets."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM sensitive_data_logs WHERE 1=1"
+            params: List[Any] = []
+
+            if category:
+                query += " AND data_type = ?"
+                params.append(category.lower())
+            if tool_name:
+                query += " AND tool_name = ?"
+                params.append(tool_name)
+            if session_id:
+                query += " AND session_id = ?"
+                params.append(session_id)
+            if severity:
+                query += " AND severity = ?"
+                params.append(severity.lower())
+
+            query += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(limit)
+
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "call_id": row["call_id"],
+                    "agent_id": row["agent_id"],
+                    "session_id": row["session_id"],
+                    "tool_name": row["tool_name"],
+                    "data_type": row["data_type"],
+                    "location": row["location"],
+                    "value_hash": row["value_hash"],
+                    "masked_value": row["masked_value"],
+                    "severity": row["severity"],
+                    "explanation": row["explanation"],
+                    "timestamp": row["timestamp"],
+                }
+                for row in rows
+            ]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -679,6 +810,7 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS approvals")
             cursor.execute("DROP TABLE IF EXISTS audit_logs")
             cursor.execute("DROP TABLE IF EXISTS prompt_security_logs")
+            cursor.execute("DROP TABLE IF EXISTS sensitive_data_logs")
             conn.commit()
         self.init_db()
 
