@@ -50,6 +50,14 @@ class Settings(BaseSettings):
     risk_block_threshold: int = 85     # Risk score >= 85 maps to BLOCK
     risk_approval_threshold: int = 60  # Risk score >= 60 maps to REQUIRE_APPROVAL
 
+    # [PHASE 3.1] Agent Behavioral DNA / Profiling Settings
+    behavioral_profiling_enabled: bool = True
+    behavioral_min_training_samples: int = 10        # Cold-start threshold
+    behavioral_anomaly_threshold: float = -0.5       # IsolationForest score boundary (more negative = anomalous)
+    behavioral_contamination: float = 0.1            # IsolationForest expected anomaly fraction
+    behavioral_model_persistence_path: str = "behavioral_models"  # Directory for saved models
+    behavioral_risk_score_weight: int = 25           # Max score delta added to risk engine for CRITICAL anomaly
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
