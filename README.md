@@ -1,12 +1,12 @@
-# AgentGuard — AI Agent Security Gateway (Phase 1.1)
+# AgentGuard — AI Agent Security Gateway
 
 AgentGuard is an AI Agent Security Gateway designed to govern, inspect, and enforce security policies over autonomous agent actions and tool calls.
 
-This repository implements **Phase 1.1: Project Foundation & Agent Setup**.
+This repository implements **Phase 1.1 (Foundation & Agent Setup)** and **Phase 1.2 (Security Interception Layer)**.
 
 ---
 
-## Architecture Overview
+## Architecture Overview (Phase 1.2)
 
 ```
                                       +-------------------------+
@@ -17,6 +17,7 @@ This repository implements **Phase 1.1: Project Foundation & Agent Setup**.
                                       +-------------------------+
                                       |   FastAPI REST Gateway   |
                                       |      POST /agent/run    |
+                                      |   GET /agent/audit-logs |
                                       +------------+------------+
                                                    |
                                                    v
@@ -25,45 +26,44 @@ This repository implements **Phase 1.1: Project Foundation & Agent Setup**.
 |                                                                                               |
 |      +---------------+       needs tool?        +--------------------------+                  |
 |      |  Agent Node   | -----------------------> |        Tools Node        |                  |
-|      | (LLM Planner) | <----------------------- | (invoke_tool Dispatcher) |                  |
+|      | (LLM Planner) | <----------------------- | (invoke_tool Gateway)    |                  |
 |      +---------------+       tool result        +------------+-------------+                  |
 +--------------------------------------------------------------|--------------------------------+
                                                                |
-                                       Phase 1.2 Interceptor   v
-                                       ================> [ SECURITY HOOK ]
-                                                               |
                                                                v
-                                                  +-------------------------+
-                                                  | FastMCP Tool Adapter    |
-                                                  +------------+------------+
-                                                               |
-                                     +-------------------------+-------------------------+
-                                     |                         |                         |
-                                     v                         v                         v
-                           +-------------------+     +-------------------+     +-------------------+
-                           |   search_emails   |     |     read_file     |     |    send_email     |
-                           +---------+---------+     +---------+---------+     +---------+---------+
-                                     |                         |                         |
-                                     +-------------------------+-------------------------+
-                                                               |
-                                                               v
-                                                  +-------------------------+
-                                                  | In-Memory Synthetic DB  |
-                                                  | (mock emails & files)   |
-                                                  +-------------------------+
+                                      +-----------------------------------------+
+                                      |   AGENTGUARD SECURITY INTERCEPTOR       |
+                                      |=========================================|
+                                      | 1. Capture: agent_id, session_id, tool, |
+                                      |    arguments, UTC timestamp, call_id    |
+                                      | 2. Policy Evaluation (Phase 1.3 ready)  |
+                                      | 3. Structured Logging & Audit Record    |
+                                      | 4. Perimeter Context Token Authorization|
+                                      +--------------------+--------------------+
+                                                           |
+                                  Authorized Token Context | (Direct execution without token
+                                                           |  is BLOCKED by SecurityBypassError)
+                                                           v
+                                              +-------------------------+
+                                              |    MCP Tool Registry    |
+                                              | (FastMCP / Tool Impls)  |
+                                              +------------+------------+
+                                                           |
+                                 +-------------------------+-------------------------+
+                                 |                         |                         |
+                                 v                         v                         v
+                       +-------------------+     +-------------------+     +-------------------+
+                       |   search_emails   |     |     read_file     |     |    send_email     |
+                       +---------+---------+     +---------+---------+     +---------+---------+
+                                 |                         |                         |
+                                 +-------------------------+-------------------------+
+                                                           |
+                                                           v
+                                              +-------------------------+
+                                              | In-Memory Synthetic DB  |
+                                              | (mock emails & files)   |
+                                              +-------------------------+
 ```
-
----
-
-## Tech Stack
-
-- **Python**: 3.11+ (verified on 3.12)
-- **Web Framework**: FastAPI & Uvicorn
-- **Agent Orchestration**: LangGraph (`StateGraph`, ReAct flow)
-- **Tool Protocol**: MCP (Model Context Protocol) via FastMCP
-- **LLM Integration**: LangChain (`BaseChatModel`, `ChatOpenAI`, and built-in offline `MockAgentLLM`)
-- **Data Validation & Settings**: Pydantic v2 & Pydantic-Settings
-- **Environment Management**: python-dotenv
 
 ---
 
@@ -77,27 +77,35 @@ AgentGuard/
 │   ├── main.py                   # FastAPI application setup and lifespan
 │   ├── api/
 │   │   ├── __init__.py
-│   │   └── routes.py             # REST endpoints: /agent/run, /agent/tools, /health
+│   │   └── routes.py             # REST endpoints: /agent/run, /agent/tools, /agent/audit-logs, /health
+│   ├── interceptor/              # [PHASE 1.2] Security Interception Layer
+│   │   ├── __init__.py
+│   │   ├── models.py             # ToolCallContext, InterceptionDecision, AuditLogRecord
+│   │   ├── interceptor.py        # SecurityInterceptor engine & SecurityBypassError guard
+│   │   ├── audit.py              # In-memory thread-safe AuditStore and structured logger
+│   │   └── policy.py             # BasePolicy contract ready for Phase 1.3 Policy Engine
 │   ├── mcp_server/
 │   │   ├── __init__.py
 │   │   ├── server.py             # FastMCP server instance and tool registrations
-│   │   └── tools.py              # Synthetic tools: search_emails, read_file, send_email
+│   │   └── tools.py              # Synthetic tools: search_emails, read_file, send_email (with bypass guards)
 │   ├── agent/
 │   │   ├── __init__.py
-│   │   ├── adapter.py            # FastMCP to LangChain adapter with Phase 1.2 interceptor hook
-│   │   ├── state.py              # LangGraph AgentState typed dictionary
+│   │   ├── adapter.py            # FastMCP to LangChain adapter routing through interceptor
+│   │   ├── state.py              # LangGraph AgentState (messages, agent_id, session_id, security_context)
 │   │   ├── graph.py              # Compiled LangGraph workflow (agent -> tools -> agent -> END)
 │   │   └── llm.py                # LLM factory (ChatOpenAI with automatic offline mock fallback)
 │   └── data/
 │       ├── __init__.py
 │       └── mock_db.py            # In-memory synthetic datastore for emails and virtual files
 ├── scripts/
-│   └── verify_phase1_1.py        # End-to-end automated verification script
+│   ├── verify_phase1_1.py        # Phase 1.1 verification script
+│   └── verify_phase1_2.py        # Phase 1.2 interception verification script
 ├── tests/
 │   ├── __init__.py
-│   ├── test_mcp_tools.py         # Unit tests for synthetic tools and FastMCP server
-│   ├── test_agent.py             # Integration tests for LangGraph agent and interceptor
-│   └── test_api.py               # REST API tests for FastAPI endpoints
+│   ├── test_interception.py      # [PHASE 1.2] Bypass prevention, metadata capture, & audit tests
+│   ├── test_mcp_tools.py         # Unit tests for mock tools & FastMCP server
+│   ├── test_agent.py             # Integration tests for LangGraph agent
+│   └── test_api.py               # REST API tests including audit logs
 ├── .env.example                  # Environment configuration template
 ├── .gitignore                    # Python gitignore
 ├── requirements.txt              # Project dependencies
@@ -107,166 +115,79 @@ AgentGuard/
 
 ---
 
-## Mock Tools Specification
+## Phase 1.2 Security Features
 
-All tools operate on synthetic in-memory fixtures. No external services, files, or network endpoints are touched.
+### 1. Mandatory Interception & Bypass Prevention
+Every tool call is wrapped inside the `SecurityInterceptor`. If any caller attempts to invoke tool implementations directly (e.g. `search_emails_impl(...)`) without passing through the interceptor, a `SecurityBypassError` is immediately raised:
+```python
+from app.mcp_server.tools import search_emails_impl
 
-| Tool Name | Arguments | Description |
-|---|---|---|
-| `search_emails` | `query: str`, `limit: int = 5` | Searches mock emails by keyword in subject, body, sender, or tags. |
-| `read_file` | `file_path: str` | Reads virtual file content (e.g. `/data/policies/security_guidelines.txt`). |
-| `send_email` | `to: str`, `subject: str`, `body: str` | Dispatches a synthetic email and registers it in the mock sent ledger. |
+# This raises SecurityBypassError:
+search_emails_impl("security")
+# SecurityBypassError: Direct execution of tool 'search_emails' forbidden. All tool calls must be routed through AgentGuard Security Interceptor.
+```
+
+### 2. Context Metadata Capture
+The interceptor captures and logs the following execution context for every single tool request:
+- `call_id`: Unique identifier for the invocation event.
+- `agent_id`: Identifier of the calling agent (e.g. `agentguard-agent` or custom ID).
+- `session_id`: Session or trace identifier for correlation across turns.
+- `tool_name`: Name of the MCP tool (`search_emails`, `read_file`, `send_email`).
+- `arguments`: Complete dictionary of tool arguments.
+- `timestamp`: UTC ISO 8601 timestamp.
+- `security_context`: Upstream caller credentials, user roles, or tenant context.
+
+### 3. Structured Logging & Audit Trail
+Every tool request and execution outcome is logged via Python's standard `logging` and recorded in a queryable in-memory ledger (`AuditStore`).
+Audit logs can be retrieved programmatically or through the REST API:
+```bash
+curl "http://localhost:8000/agent/audit-logs?session_id=sess-12345"
+```
+
+### 4. Phase 1.3 Policy Engine Readiness
+The interceptor uses an extensible `BasePolicy` contract:
+```python
+class BasePolicy(ABC):
+    @abstractmethod
+    def evaluate(self, context: ToolCallContext) -> InterceptionDecision:
+        pass
+```
+Custom security rules, rate limiters, DLP checks, and prompt injection filters can be registered via `interceptor.register_policy(policy)` without modifying agent or tool logic.
 
 ---
 
 ## Setup & Execution
 
-### 1. Prerequisites
-- Python 3.11 or newer
-- `pip` and virtual environment support
-
-### 2. Environment Setup
-Clone or enter the project directory and create a virtual environment:
-
+### 1. Environment Setup
 ```bash
-# Windows
 python -m venv .venv
-.venv\Scripts\activate
+# Activate:
+.venv\Scripts\activate   # Windows
+source .venv/bin/activate # Linux / macOS
 
-# Linux / macOS
-python3 -m venv .venv
-source .venv/bin/activate
-```
-
-Install dependencies:
-```bash
 pip install -r requirements.txt
-```
-
-### 3. Environment Variables
-Copy `.env.example` to `.env`:
-```bash
 cp .env.example .env
 ```
 
-Configuration parameters:
-```ini
-APP_NAME=AgentGuard
-APP_ENV=development
-API_HOST=0.0.0.0
-API_PORT=8000
-LOG_LEVEL=INFO
-
-# Optional: Set your OpenAI API key to use real LLMs (e.g. gpt-4o-mini).
-# If left empty, AgentGuard runs in deterministic mock mode for zero-cost offline testing.
-OPENAI_API_KEY=
-AGENT_MODEL=gpt-4o-mini
-AGENT_TEMPERATURE=0.0
-MOCK_LLM_MODE=false
-```
-
-### 4. Running the FastAPI Gateway
-Start the server using `run.py`:
+### 2. Running the FastAPI Gateway
 ```bash
 python run.py
 ```
-Or directly with Uvicorn:
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-```
+API runs on `http://localhost:8000`. Interactive docs at `http://localhost:8000/docs`.
 
-The gateway will be accessible at:
-- API Index: `http://localhost:8000/`
-- Interactive OpenAPI Docs: `http://localhost:8000/docs`
-- Health Endpoint: `http://localhost:8000/health`
-
-### 5. Running the Standalone FastMCP Server
-The FastMCP server can be executed directly as an independent STDIO MCP server:
-```bash
-python -m app.mcp_server.server
-```
-
----
-
-## API Usage Examples
-
-### 1. Health Check
-```bash
-curl http://localhost:8000/health
-```
-
-Response:
-```json
-{
-  "status": "healthy",
-  "app_name": "AgentGuard",
-  "environment": "development",
-  "llm_mode": "mock",
-  "model_name": "gpt-4o-mini",
-  "available_tools_count": 3,
-  "available_tools": [
-    "search_emails",
-    "read_file",
-    "send_email"
-  ]
-}
-```
-
-### 2. Execute Agent with `search_emails`
-```bash
-curl -X POST http://localhost:8000/agent/run \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Please search emails regarding security briefing"}'
-```
-
-### 3. Execute Agent with `read_file`
-```bash
-curl -X POST http://localhost:8000/agent/run \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Read file /data/policies/security_guidelines.txt"}'
-```
-
-### 4. Execute Agent with `send_email`
-```bash
-curl -X POST http://localhost:8000/agent/run \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Send email to auditor@agentguard.local with system status report"}'
-```
-
----
-
-## Testing & Verification
-
-Run the automated pytest suite (20 tests covering unit and integration testing):
+### 3. Running Tests
 ```bash
 pytest -v
 ```
+All 27 unit and integration tests will execute (interception layer, bypass prevention, MCP tools, LangGraph agent, and REST API).
 
-Run the live end-to-end verification script against a running gateway:
+### 4. Live End-to-End Verification
+With the server running in one terminal, run:
 ```bash
-python scripts/verify_phase1_1.py
+python scripts/verify_phase1_2.py
 ```
-
----
-
-## Modularity & Phase 1.2 Readiness
-
-In `app/agent/adapter.py`, all tool executions routed from the LangGraph agent pass through the `invoke_tool` gateway function:
-
-```python
-def invoke_tool(tool_name: str, arguments: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> str:
-    # Modular Phase 1.2 Security Gateway Hook
-    if _ACTIVE_INTERCEPTOR is not None:
-        blocked_reason = _ACTIVE_INTERCEPTOR(tool_name, arguments, context)
-        if blocked_reason:
-            return json.dumps({
-                "status": "blocked",
-                "error": "SECURITY_POLICY_VIOLATION",
-                "reason": blocked_reason
-            })
-
-    # Dispatch to FastMCP tool
-    ...
-```
-
-In Phase 1.2, AgentGuard's policy engine, prompt injection filters, and data loss prevention (DLP) rules can be cleanly registered into `set_security_interceptor(...)` without modifying the core agent, MCP server, or API layer.
+This script tests:
+1. Attempting direct tool bypass (asserts `SecurityBypassError` is raised).
+2. Health check inspection (`interceptor_active: True`).
+3. Running an agent query via `POST /agent/run` with `agent_id` and `session_id`.
+4. Querying `GET /agent/audit-logs` and asserting all execution metadata was captured.

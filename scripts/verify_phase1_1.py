@@ -10,6 +10,10 @@ Sends requests to the live FastAPI gateway for:
 import json
 import urllib.request
 import sys
+from pathlib import Path
+
+# Ensure project root is in sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 BASE_URL = "http://127.0.0.1:8000"
 

@@ -11,7 +11,10 @@ import json
 import urllib.request
 import sys
 import uuid
-import pytest
+from pathlib import Path
+
+# Ensure project root is in sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.mcp_server.tools import search_emails_impl
 from app.interceptor.interceptor import SecurityBypassError
