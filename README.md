@@ -2,11 +2,11 @@
 
 AgentGuard is an AI Agent Security Gateway designed to govern, inspect, and enforce security policies over autonomous agent actions and tool calls.
 
-This repository implements **Phase 1.1 (Foundation & Agent Setup)**, **Phase 1.2 (Security Interception Layer)**, and **Phase 1.3 (Policy & Decision Engine)**.
+This repository implements the complete **Phase 1: Foundation, Security Interception, Policy Engine & End-to-End Integration** (Phases 1.1 through 1.4).
 
 ---
 
-## Architecture Overview (Phase 1.3)
+## Architecture Overview (Phase 1.4)
 
 ```
                                       +-------------------------+
@@ -17,9 +17,11 @@ This repository implements **Phase 1.1 (Foundation & Agent Setup)**, **Phase 1.2
                                       +-------------------------+
                                       |   FastAPI REST Gateway   |
                                       |      POST /agent/run    |
+                                      |   POST /agent/resume    |
                                       |   GET /agent/audit-logs |
                                       |   GET /agent/policies   |
                                       |   GET /agent/approvals  |
+                                      |   POST /approvals/...   |
                                       +------------+------------+
                                                    |
                                                    v
@@ -46,26 +48,37 @@ This repository implements **Phase 1.1 (Foundation & Agent Setup)**, **Phase 1.2
                                                            |
                                                            v
                                       +-----------------------------------------+
-                                      |     POLICY & DECISION ENGINE (1.3)      |
+                                      |        POLICY & DECISION ENGINE         |
                                       |-----------------------------------------|
                                       | - Agent Permissions (Tool-level RBAC)   |
                                       | - Deterministic Argument Validation     |
                                       | - Sensitive Action Gating (send_email)  |
+                                      | - Fail-Closed Execution Controls        |
                                       +--------------------+--------------------+
                                                            |
-                                              +------------+------------+
-                                              |                         |
-                               (ALLOW)        v                         v  (REQUIRE_APPROVAL)
-                    +-----------------------------+       +-----------------------------+
-                    | Context-Token Authorization |       | SQLite Approvals Queue      |
-                    | Dispatch to MCP Tool        |       | Paused pending operator     |
-                    +--------------+--------------+       | review via REST API         |
-                                   |                      +-----------------------------+
-                                   v
-                      +-------------------------+
-                      | In-Memory Synthetic DB  |
-                      | (mock emails & files)   |
-                      +-------------------------+
+                      +------------------------------------+------------------------------------+
+                      |                                    |                                    |
+            (ALLOW)   v                          (BLOCK)   v                 (REQUIRE_APPROVAL) v
+   +-----------------------------+        +-----------------------------+        +-----------------------------+
+   | Context-Token Authorization |        | Immediate Execution Halt    |        | SQLite Approvals Queue      |
+   | Dispatch to FastMCP Tool    |        | Return structured error     |        | Human SecOps Review         |
+   +--------------+--------------+        | Zero tool invocation        |        +--------------+--------------+
+                  |                       +-----------------------------+                       |
+                  v                                                              +--------------+--------------+
+     +-------------------------+                                                 |                             |
+     | Synthetic Mock DB       |                                      (APPROVE)  v                    (REJECT) v
+     | (virtual emails & files)|                                  +-----------------------+     +-----------------------+
+     +-------------------------+                                  | Token-Authorized Exec |     | Rejection Recorded    |
+                                                                  | Replay Guard (1-time) |     | Execution Forbidden   |
+                                                                  +-----------+-----------+     +-----------+-----------+
+                                                                              |                             |
+                                                                              +--------------+--------------+
+                                                                                             |
+                                                                                             v
+                                                                                +-------------------------+
+                                                                                | Agent Workflow Resume   |
+                                                                                | Synthesizes final reply |
+                                                                                +-------------------------+
 ```
 
 ---
@@ -80,26 +93,26 @@ AgentGuard/
 │   ├── main.py                   # FastAPI application setup and lifespan
 │   ├── api/
 │   │   ├── __init__.py
-│   │   └── routes.py             # REST endpoints: /agent/run, /tools, /audit-logs, /policies, /approvals
-│   ├── interceptor/              # [PHASE 1.2] Security Interception Layer
+│   │   └── routes.py             # REST endpoints: /agent/run, /agent/resume, /tools, /audit-logs, /policies, /approvals
+│   ├── interceptor/              # Security Interception Layer
 │   │   ├── __init__.py
 │   │   ├── models.py             # ToolCallContext, InterceptionDecision, AuditLogRecord
-│   │   ├── interceptor.py        # SecurityInterceptor engine & SecurityBypassError guard
+│   │   ├── interceptor.py        # SecurityInterceptor engine, execute_approved_action, & SecurityBypassError guard
 │   │   ├── audit.py              # In-memory and SQLite audit log store
 │   │   └── policy.py             # BasePolicy abstract contract
-│   ├── policy/                   # [PHASE 1.3] Policy & Decision Engine
+│   ├── policy/                   # Policy & Decision Engine
 │   │   ├── __init__.py
-│   │   ├── models.py             # PolicyRule, ArgumentRule, ApprovalRequest
+│   │   ├── models.py             # PolicyRule, ArgumentRule, ApprovalRequest, ApprovalStatus
 │   │   ├── engine.py             # PolicyEngine evaluating ALLOW, BLOCK, REQUIRE_APPROVAL
-│   │   ├── validator.py          # Deterministic argument validation rules
-│   │   └── repository.py         # Persistent SQLite repository for policies & approvals
+│   │   ├── validator.py          # Deterministic argument validation rules (path traversal, domain blacklist, bounds)
+│   │   └── repository.py         # Persistent SQLite repository for policies, approvals, and audit logs
 │   ├── mcp_server/
 │   │   ├── __init__.py
 │   │   ├── server.py             # FastMCP server instance and tool registrations
 │   │   └── tools.py              # Synthetic tools: search_emails, read_file, send_email (with bypass guards)
 │   ├── agent/
 │   │   ├── __init__.py
-│   │   ├── adapter.py            # FastMCP to LangChain adapter routing through interceptor
+│   │   ├── adapter.py            # FastMCP to LangChain adapter routing strictly through interceptor
 │   │   ├── state.py              # LangGraph AgentState (messages, agent_id, session_id, security_context)
 │   │   ├── graph.py              # Compiled LangGraph workflow (agent -> tools -> agent -> END)
 │   │   └── llm.py                # LLM factory (ChatOpenAI with automatic offline mock fallback)
@@ -109,14 +122,16 @@ AgentGuard/
 ├── scripts/
 │   ├── verify_phase1_1.py        # Phase 1.1 verification script
 │   ├── verify_phase1_2.py        # Phase 1.2 interception verification script
-│   └── verify_phase1_3.py        # Phase 1.3 policy engine verification script
+│   ├── verify_phase1_3.py        # Phase 1.3 policy engine verification script
+│   └── verify_phase1_4.py        # Phase 1.4 end-to-end pipeline verification script
 ├── tests/
 │   ├── __init__.py
-│   ├── test_policy_engine.py     # [PHASE 1.3] Policy permissions, validation, & approval tests
-│   ├── test_interception.py      # [PHASE 1.2] Bypass prevention, metadata capture, & audit tests
+│   ├── test_e2e.py               # [PHASE 1.4] End-to-end integration tests (allow, block, approvals, timeout, replay)
+│   ├── test_policy_engine.py     # Policy permissions, argument validation, & approval tests
+│   ├── test_interception.py      # Bypass prevention, metadata capture, & audit tests
 │   ├── test_mcp_tools.py         # Unit tests for mock tools & FastMCP server
 │   ├── test_agent.py             # Integration tests for LangGraph agent
-│   └── test_api.py               # REST API tests including policies and approvals
+│   └── test_api.py               # REST API tests including policies, approvals, and execution
 ├── .env.example                  # Environment configuration template
 ├── .gitignore                    # Python gitignore (including *.db)
 ├── requirements.txt              # Project dependencies
@@ -126,78 +141,121 @@ AgentGuard/
 
 ---
 
-## Phase 1.3 Decision & Policy Engine Features
+## Security Pipeline & End-to-End Lifecycle (Phase 1.4)
 
-### 1. Three Security Decisions
-- **`ALLOW`**: Call satisfies all agent permissions and argument constraints. Executed securely.
-- **`BLOCK`**: Call violates policy (unauthorized tool, path traversal, blacklisted domain, etc.). Execution is immediately halted and returns a structured `SECURITY_POLICY_VIOLATION`.
-- **`REQUIRE_APPROVAL`**: Call involves a sensitive action (e.g. `send_email`). Pauses execution, enqueues an `ApprovalRequest` in SQLite, and returns `status: "requires_approval"` with an `approval_id`.
+### 1. Unified Security Pipeline
+Every tool request originating from the LangGraph agent follows a deterministic security pipeline:
+$$\text{Request} \longrightarrow \text{Interceptor} \longrightarrow \text{Policy Evaluation} \longrightarrow \text{Decision} \longrightarrow \text{Execution / Approval Queue}$$
 
-### 2. Tool-Level Permissions (RBAC)
-Configurable policies map agent identities to tool decisions:
-- Pre-configured agent permissions:
-  - `*` (Default): `search_emails` (ALLOW), `read_file` (ALLOW), `send_email` (REQUIRE_APPROVAL).
-  - `restricted-agent`: `read_file` (BLOCK), `send_email` (BLOCK).
-  - `admin-agent`: `send_email` (ALLOW - pre-approved administrative access).
+### 2. Decision Outcomes
+- **`ALLOW`**: Call satisfies RBAC and argument rules. Executed under a single-use context token.
+- **`BLOCK`**: Call violates RBAC (unauthorized tool) or argument rules (path traversal, blacklisted domain). Tool execution is strictly prevented (zero execution), and a structured `SECURITY_POLICY_VIOLATION` is returned.
+- **`REQUIRE_APPROVAL`**: Call triggers sensitive action gating (e.g. `send_email`). Pauses agent execution, stores an `ApprovalRequest` in SQLite, and alerts the operator.
 
-### 3. Deterministic Argument Validation
-- **Path Traversal Protection (`read_file`)**:
-  - Forbids path traversal sequences (`..`, `../`, `..\\`).
-  - Restricts virtual paths to the permitted directory (`/data/`).
-- **Email Validation & Domain Blacklisting (`send_email`)**:
-  - Enforces valid email syntax (`user@domain.ext`).
-  - Rejects malicious domains (`@evil.com`, `@attacker.local`, `@blacklisted.net`).
-  - Enforces non-empty subject lines.
-- **Query & Limit Bounds (`search_emails`)**:
-  - Enforces maximum character limits (150 chars).
-  - Enforces limit boundaries ($1 \le limit \le 50$).
+### 3. Complete Human Approval & Execution Lifecycle
+1. **Approval Request**: Gated actions enter `PENDING` state with an expiry timeout.
+2. **Anti-Self-Approval Guard**: Agents cannot approve their own actions. Calls from `reviewer_id == agent_id` fail with `403 Forbidden`.
+3. **Operator Review**: Authorized humans approve (`APPROVE`) or reject (`REJECT`) via `POST /agent/approvals/{id}/review`.
+4. **Authorized Execution**: Approved actions are executed via `POST /agent/approvals/{id}/execute` using single-use perimeter authorization tokens.
+5. **Replay Attack Prevention**: An approved action can only be executed once. Subsequent attempts fail with `400 Bad Request` ("Replay attack prevented").
+6. **Fail-Closed Timeout**: Requests not reviewed within `timeout_seconds` automatically expire to `TIMED_OUT`. Subsequent review or execution attempts are rejected.
+7. **Agent Workflow Resumption**: `POST /agent/resume` injects approved execution results or operator rejection notices into the conversation history and invokes the LLM to synthesize the final response.
 
-### 4. Human Approval Workflow & Anti-Self-Approval Guard
-- Sensitive calls pause execution and register a record in the `approvals` table.
-- Operators review requests via `POST /agent/approvals/{approval_id}/review`.
-- **Security Rule**: Agents are strictly forbidden from approving their own actions. Attempted self-approval returns `403 Forbidden`.
-
-### 5. Persistent SQLite Storage
-Policies, argument validation rules, human approval requests, and audit logs are persisted in a local SQLite database (`agentguard.db`), configured via `Settings.database_path`.
+### 4. Persistent SQLite Storage & Complete Audit Trail
+- All policies, argument validation rules, approval requests, and tool execution logs are stored in `agentguard.db`.
+- Queryable via `GET /agent/audit-logs` by `session_id`, `agent_id`, or `tool_name`.
 
 ---
 
-## REST Endpoints
+## REST API Reference
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/agent/run` | Execute LangGraph agent (governed by Policy Engine). |
+| `POST` | `/agent/run` | Execute LangGraph agent (governed by AgentGuard perimeter). |
+| `POST` | `/agent/resume` | Resume agent conversational flow post-approval or rejection. |
 | `GET` | `/agent/tools` | List active tools and input schemas. |
 | `GET` | `/agent/audit-logs` | Filter and query captured tool call audit logs. |
 | `GET` | `/agent/policies` | List active policy rules. |
 | `POST` | `/agent/policies` | Create or update a policy rule. |
 | `DELETE` | `/agent/policies/{id}` | Delete a policy rule. |
 | `GET` | `/agent/approvals` | List pending or reviewed human approval requests. |
-| `POST` | `/agent/approvals/{id}/review` | Operator decision (`APPROVE` or `REJECT`). |
+| `POST` | `/agent/approvals/{id}/review` | Submit human operator decision (`APPROVE` or `REJECT`). |
+| `POST` | `/agent/approvals/{id}/execute` | Execute an approved sensitive tool call under perimeter authorization. |
 | `GET` | `/health` | Gateway, interceptor, and policy engine health. |
+
+---
+
+## Example Workflows
+
+### 1. Allowed Tool Execution
+```bash
+curl -X POST http://127.0.0.1:8000/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Search emails for security briefing", "agent_id": "auditor-agent"}'
+```
+
+### 2. Blocked Call (Path Traversal Attempt)
+```bash
+curl -X POST http://127.0.0.1:8000/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Read file /data/policies/../../etc/passwd", "agent_id": "auditor-agent"}'
+```
+
+### 3. Sensitive Action (Approval -> Review -> Execute -> Resume)
+```bash
+# 1. Trigger sensitive action
+curl -X POST http://127.0.0.1:8000/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Send email to oncall@agentguard.local with system health update", "agent_id": "ops-agent"}'
+# Returns approval_id: "appr-..."
+
+# 2. Operator reviews and approves
+curl -X POST http://127.0.0.1:8000/agent/approvals/<approval_id>/review \
+  -H "Content-Type: application/json" \
+  -d '{"decision": "APPROVE", "reviewer_id": "secops-lead", "comment": "Verified valid oncall recipient"}'
+
+# 3. Execute approved action
+curl -X POST http://127.0.0.1:8000/agent/approvals/<approval_id>/execute
+
+# 4. Resume agent workflow
+curl -X POST http://127.0.0.1:8000/agent/resume \
+  -H "Content-Type: application/json" \
+  -d '{"approval_id": "<approval_id>"}'
+```
 
 ---
 
 ## Testing & Verification
 
-Run the full pytest suite (41 tests):
+### Pytest Test Suite (48 Tests)
+Run all unit, integration, security, and end-to-end tests:
 ```bash
 pytest -v
 ```
 
-Run the live Phase 1.3 verification script against a running gateway:
+Test breakdown:
+- `tests/test_e2e.py` (7 tests): Full end-to-end integration flows (allow, block, path traversal, malicious domain, approval review & execute, operator rejection, approval timeout fail-closed).
+- `tests/test_policy_engine.py` (12 tests): RBAC permissions, argument validations, approval creation.
+- `tests/test_interception.py` (8 tests): Perimeter bypass defense, token authorization, metadata capture.
+- `tests/test_mcp_tools.py` (6 tests): Mock tools implementations and input validations.
+- `tests/test_agent.py` (6 tests): LangGraph ReAct agent invocation and adapter.
+- `tests/test_api.py` (9 tests): FastAPI REST endpoints, CRUD policies, audit logs.
+
+### Live End-to-End Verification Script
+Run the automated live verification script against a running gateway:
 ```bash
-# Terminal 1:
+# Terminal 1: Start gateway
 python run.py
 
-# Terminal 2:
-python scripts/verify_phase1_3.py
+# Terminal 2: Run Phase 1.4 verification
+python scripts/verify_phase1_4.py
 ```
 Verification checks:
-1. System health reports `policy_engine_active: true`.
-2. Authorized tool execution (`ALLOW`).
-3. Unauthorized agent tool execution (`BLOCK`).
-4. Path traversal argument rejection (`BLOCK`).
-5. Sensitive action gating (`REQUIRE_APPROVAL`).
-6. Agent self-approval attempt (`403 Forbidden`).
-7. Human operator approval review (`APPROVED`).
+1. System health check (`GET /health`).
+2. Allowed tool execution (`search_emails` through FastMCP).
+3. Unauthorized agent blocked (`restricted-agent` reading files).
+4. Path traversal blocked (`read_file` with `..`).
+5. Blacklisted email domain blocked (`attacker@evil.com`).
+6. Sensitive action full lifecycle (`send_email` -> approval pause -> anti-self-approval guard -> operator approval -> authorized execution -> replay attack prevention -> agent resumption).
+7. Operator rejection lifecycle (rejection -> execution forbidden -> agent notified).
+8. Audit trail persistence (`GET /agent/audit-logs`).
