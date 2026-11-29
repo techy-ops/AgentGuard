@@ -1,0 +1,270 @@
+"""AgentGuard Security Interceptor.
+
+Enforces that every tool invocation is inspected, authorized, logged, and audited.
+Prevents direct bypass of the security perimeter using thread/task-local context tokens.
+"""
+
+import time
+import json
+import uuid
+import logging
+import contextvars
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional, Callable, List
+
+from app.interceptor.models import (
+    ToolCallContext,
+    InterceptionDecision,
+    InterceptionStatus,
+    AuditLogRecord,
+)
+from app.interceptor.audit import audit_store
+from app.interceptor.policy import BasePolicy, DefaultAllowPolicy
+
+logger = logging.getLogger("agentguard.interceptor")
+
+# Thread/Task-local execution token used to verify authorization
+_interceptor_token: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_interceptor_token", default=None
+)
+
+
+class SecurityBypassError(RuntimeError):
+    """Raised when a tool is executed directly without passing through AgentGuard."""
+    pass
+
+
+def verify_interceptor_authorization(tool_name: str) -> None:
+    """Check that current execution has been properly routed through the interceptor.
+
+    Raises:
+        SecurityBypassError: If no active interceptor token is found in the current context.
+    """
+    token = _interceptor_token.get()
+    if not token:
+        logger.critical(
+            "SECURITY PERIMETER BREACH: Unauthorized direct execution attempt detected for tool '%s'!",
+            tool_name
+        )
+        raise SecurityBypassError(
+            f"Direct execution of tool '{tool_name}' forbidden. "
+            f"All tool calls must be routed through AgentGuard Security Interceptor."
+        )
+
+
+class SecurityInterceptor:
+    """Security Interceptor Gateway presiding between LangGraph and MCP Tools."""
+
+    def __init__(self):
+        self._policies: List[BasePolicy] = [DefaultAllowPolicy()]
+
+    def register_policy(self, policy: BasePolicy) -> None:
+        """Add a security policy to the evaluation pipeline."""
+        self._policies.append(policy)
+        logger.info("Registered security policy: %s", policy.__class__.__name__)
+
+    def remove_policy(self, policy_class) -> None:
+        """Remove policies matching a specific class."""
+        self._policies = [p for p in self._policies if not isinstance(p, policy_class)]
+
+    def clear_policies(self) -> None:
+        """Reset policy pipeline to default allow."""
+        self._policies = [DefaultAllowPolicy()]
+
+    def intercept_and_execute(
+        self,
+        context: ToolCallContext,
+        executor: Callable[[Dict[str, Any]], str]
+    ) -> str:
+        """Inspect, authorize, log, and execute a tool call request.
+
+        Args:
+            context: Captured metadata (agent_id, session_id, tool_name, arguments, timestamp).
+            executor: The callable executing the underlying tool implementation.
+
+        Returns:
+            JSON string containing either the tool output or a structured error/blocked payload.
+        """
+        start_time = time.perf_counter()
+
+        logger.info(
+            "INTERCEPTION [START] | call_id=%s | agent=%s | session=%s | tool=%s | args=%s",
+            context.call_id,
+            context.agent_id,
+            context.session_id,
+            context.tool_name,
+            context.arguments,
+        )
+
+        # 1. Evaluate policies
+        decision = InterceptionDecision(
+            status=InterceptionStatus.ALLOW,
+            reason="Pre-evaluation pass"
+        )
+        try:
+            for policy in self._policies:
+                pol_decision = policy.evaluate(context)
+                if pol_decision.status == InterceptionStatus.BLOCK:
+                    decision = pol_decision
+                    break
+                elif pol_decision.status == InterceptionStatus.ERROR:
+                    decision = pol_decision
+                    break
+                elif pol_decision.modified_arguments:
+                    context.arguments = pol_decision.modified_arguments
+        except Exception as eval_exc:
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            logger.error(
+                "INTERCEPTION [EVAL_ERROR] | call_id=%s | tool=%s | error=%s",
+                context.call_id,
+                context.tool_name,
+                eval_exc,
+                exc_info=True
+            )
+            audit_store.record(AuditLogRecord(
+                call_id=context.call_id,
+                agent_id=context.agent_id,
+                session_id=context.session_id,
+                tool_name=context.tool_name,
+                arguments=context.arguments,
+                timestamp=context.timestamp,
+                decision=InterceptionStatus.ERROR,
+                decision_reason=f"Policy evaluation failure: {str(eval_exc)}",
+                execution_status="ERROR",
+                error_message=str(eval_exc),
+                execution_duration_ms=elapsed_ms
+            ))
+            return json.dumps({
+                "status": "error",
+                "error": "INTERCEPTION_EVALUATION_ERROR",
+                "message": f"Security policy evaluation failed: {str(eval_exc)}",
+                "call_id": context.call_id,
+                "tool_name": context.tool_name
+            }, indent=2)
+
+        # 2. Handle Blocked decision
+        if decision.status == InterceptionStatus.BLOCK:
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            logger.warning(
+                "INTERCEPTION [BLOCKED] | call_id=%s | tool=%s | reason=%s",
+                context.call_id,
+                context.tool_name,
+                decision.reason
+            )
+            audit_store.record(AuditLogRecord(
+                call_id=context.call_id,
+                agent_id=context.agent_id,
+                session_id=context.session_id,
+                tool_name=context.tool_name,
+                arguments=context.arguments,
+                timestamp=context.timestamp,
+                decision=InterceptionStatus.BLOCK,
+                decision_reason=decision.reason,
+                execution_status="BLOCKED",
+                error_message=decision.reason,
+                execution_duration_ms=elapsed_ms
+            ))
+            return json.dumps({
+                "status": "blocked",
+                "error": "SECURITY_POLICY_VIOLATION",
+                "reason": decision.reason or "Tool execution forbidden by security policy.",
+                "call_id": context.call_id,
+                "tool_name": context.tool_name
+            }, indent=2)
+
+        # 3. Authorized execution: set authorization token and execute
+        token = _interceptor_token.set(context.call_id)
+        try:
+            raw_result = executor(context.arguments)
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+            # Summarize output for audit log
+            output_summary = raw_result[:200] + "..." if len(raw_result) > 200 else raw_result
+
+            logger.info(
+                "INTERCEPTION [SUCCESS] | call_id=%s | tool=%s | duration=%.2fms",
+                context.call_id,
+                context.tool_name,
+                elapsed_ms
+            )
+
+            audit_store.record(AuditLogRecord(
+                call_id=context.call_id,
+                agent_id=context.agent_id,
+                session_id=context.session_id,
+                tool_name=context.tool_name,
+                arguments=context.arguments,
+                timestamp=context.timestamp,
+                decision=InterceptionStatus.ALLOW,
+                decision_reason=decision.reason,
+                execution_status="SUCCESS",
+                output_summary=output_summary,
+                execution_duration_ms=elapsed_ms
+            ))
+            return raw_result
+
+        except Exception as exec_exc:
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            logger.error(
+                "INTERCEPTION [FAILED] | call_id=%s | tool=%s | error=%s",
+                context.call_id,
+                context.tool_name,
+                exec_exc,
+                exc_info=True
+            )
+
+            audit_store.record(AuditLogRecord(
+                call_id=context.call_id,
+                agent_id=context.agent_id,
+                session_id=context.session_id,
+                tool_name=context.tool_name,
+                arguments=context.arguments,
+                timestamp=context.timestamp,
+                decision=InterceptionStatus.ALLOW,
+                decision_reason=decision.reason,
+                execution_status="FAILED",
+                error_message=str(exec_exc),
+                execution_duration_ms=elapsed_ms
+            ))
+
+            return json.dumps({
+                "status": "error",
+                "error": "TOOL_EXECUTION_ERROR",
+                "message": f"Execution failed for tool '{context.tool_name}': {str(exec_exc)}",
+                "call_id": context.call_id,
+                "tool_name": context.tool_name
+            }, indent=2)
+
+        finally:
+            _interceptor_token.reset(token)
+
+    def intercept_call(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        executor: Callable[[Dict[str, Any]], str],
+        agent_id: str = "agentguard-agent",
+        session_id: Optional[str] = None,
+        security_context: Optional[Dict[str, Any]] = None,
+        call_id: Optional[str] = None,
+    ) -> str:
+        """Helper to create context and route through intercept_and_execute."""
+        ctx = ToolCallContext(
+            call_id=call_id or f"call-{uuid.uuid4().hex[:12]}",
+            agent_id=agent_id,
+            session_id=session_id or f"sess-{uuid.uuid4().hex[:8]}",
+            tool_name=tool_name,
+            arguments=arguments,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            security_context=security_context
+        )
+        return self.intercept_and_execute(context=ctx, executor=executor)
+
+
+# Global interceptor instance
+interceptor = SecurityInterceptor()
+
+
+def get_interceptor() -> SecurityInterceptor:
+    """Retrieve global SecurityInterceptor instance."""
+    return interceptor
