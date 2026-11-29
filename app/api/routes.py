@@ -4,6 +4,11 @@ Exposes:
 - POST /agent/run: Execute the LangGraph agent with interception
 - GET /agent/tools: List available MCP tools
 - GET /agent/audit-logs: View intercepted tool call audit records
+- GET /agent/policies: List configured security policies
+- POST /agent/policies: Add or update a security policy
+- DELETE /agent/policies/{policy_id}: Remove a security policy
+- GET /agent/approvals: List human approval requests
+- POST /agent/approvals/{approval_id}/review: Approve or reject sensitive actions
 - GET /health: Health check and gateway status
 """
 
@@ -17,6 +22,15 @@ from app.agent.graph import run_agent
 from app.agent.adapter import get_langchain_tools
 from app.interceptor.audit import audit_store
 from app.interceptor.models import AuditLogRecord
+from app.policy.models import (
+    PolicyRule,
+    PolicyDecisionType,
+    PolicyCreateRequest,
+    ApprovalRequest,
+    ApprovalStatus,
+    ApprovalReviewRequest,
+)
+from app.policy.repository import get_repository
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -79,7 +93,7 @@ class ToolMetadata(BaseModel):
     response_model=AgentRunResponse,
     status_code=status.HTTP_200_OK,
     summary="Execute Agent Request",
-    description="Invokes the LangGraph agent, ensuring every tool call is routed through the Security Interceptor."
+    description="Invokes the LangGraph agent, ensuring every tool call is evaluated by the Policy Engine."
 )
 async def execute_agent(payload: AgentRunRequest):
     """Run the AI agent with the provided prompt."""
@@ -159,7 +173,7 @@ async def get_audit_logs(
     limit: int = Query(50, ge=1, le=500, description="Maximum records to return")
 ):
     """Retrieve captured audit log entries."""
-    return audit_store.get_records(
+    return get_repository().get_audit_logs(
         session_id=session_id,
         agent_id=agent_id,
         tool_name=tool_name,
@@ -167,14 +181,127 @@ async def get_audit_logs(
     )
 
 
+# Policy Management Endpoints
+@router.get(
+    "/agent/policies",
+    response_model=List[PolicyRule],
+    summary="List Security Policies",
+    description="Retrieve configured policies filtered by agent ID or tool name."
+)
+async def list_policies(
+    agent_id: Optional[str] = Query(None, description="Filter by agent ID"),
+    tool_name: Optional[str] = Query(None, description="Filter by tool name")
+):
+    return get_repository().get_policies(agent_id=agent_id, tool_name=tool_name)
+
+
+@router.post(
+    "/agent/policies",
+    response_model=PolicyRule,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create or Update Security Policy",
+    description="Register a new policy rule governing agent tool execution."
+)
+async def create_policy(payload: PolicyCreateRequest):
+    rule = PolicyRule(
+        agent_id=payload.agent_id,
+        tool_name=payload.tool_name,
+        decision=payload.decision,
+        reason=payload.reason,
+        description=payload.description
+    )
+    return get_repository().add_policy(rule)
+
+
+@router.delete(
+    "/agent/policies/{policy_id}",
+    summary="Delete Security Policy",
+    description="Remove a configured policy rule by ID."
+)
+async def delete_policy(policy_id: str):
+    success = get_repository().delete_policy(policy_id)
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Policy with ID '{policy_id}' not found."
+        )
+    return {"status": "success", "message": f"Policy '{policy_id}' deleted."}
+
+
+# Human Approval Workflow Endpoints
+@router.get(
+    "/agent/approvals",
+    response_model=List[ApprovalRequest],
+    summary="List Approval Requests",
+    description="Retrieve pending or reviewed approval requests."
+)
+async def list_approvals(
+    approval_status: Optional[str] = Query(None, alias="status", description="Filter by status: PENDING, APPROVED, REJECTED")
+):
+    return get_repository().list_approvals(status=approval_status)
+
+
+@router.post(
+    "/agent/approvals/{approval_id}/review",
+    response_model=ApprovalRequest,
+    summary="Review Human Approval Request",
+    description="Submit an operator decision (APPROVE or REJECT) for a paused sensitive action."
+)
+async def review_approval(approval_id: str, payload: ApprovalReviewRequest):
+    repo = get_repository()
+    req = repo.get_approval(approval_id)
+    if not req:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Approval request '{approval_id}' not found."
+        )
+
+    if req.status != ApprovalStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Approval request '{approval_id}' has already been reviewed ({req.status.value})."
+        )
+
+    # Core Security Rule: Agent cannot approve its own action
+    if payload.reviewer_id.strip() == req.agent_id.strip():
+        logger.warning(
+            "SELF-APPROVAL ATTEMPT DETECTED: Agent '%s' attempted to approve its own action '%s'!",
+            req.agent_id,
+            req.tool_name
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Security Violation: Agents are strictly prohibited from approving their own sensitive actions."
+        )
+
+    decision_norm = payload.decision.upper().strip()
+    if decision_norm not in ("APPROVE", "REJECT"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Decision must be either 'APPROVE' or 'REJECT'."
+        )
+
+    new_status = ApprovalStatus.APPROVED if decision_norm == "APPROVE" else ApprovalStatus.REJECTED
+    updated = repo.review_approval(
+        approval_id=approval_id,
+        status=new_status,
+        reviewer_id=payload.reviewer_id.strip(),
+        comment=payload.comment
+    )
+    return updated
+
+
 @router.get(
     "/health",
     summary="System Health Check",
-    description="Reports the operational status of AgentGuard, runtime mode, and interceptor status."
+    description="Reports the operational status of AgentGuard, runtime mode, interceptor, and policy engine status."
 )
 async def health_check():
     """Verify that FastAPI and agent subsystems are healthy."""
     tools = get_langchain_tools()
+    repo = get_repository()
+    pending = [a for a in repo.list_approvals(status="PENDING")]
+
     return {
         "status": "healthy",
         "app_name": settings.app_name,
@@ -182,6 +309,9 @@ async def health_check():
         "llm_mode": "mock" if settings.is_mock_llm else "openai",
         "model_name": settings.agent_model,
         "interceptor_active": True,
+        "policy_engine_active": True,
+        "policies_count": repo.count_policies(),
+        "pending_approvals_count": len(pending),
         "total_intercepted_calls": audit_store.count(),
         "available_tools_count": len(tools),
         "available_tools": [t.name for t in tools]
