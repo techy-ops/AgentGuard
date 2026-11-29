@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     log_level: str = "INFO"
+    database_path: str = "agentguard.db"
 
     # LLM Settings
     openai_api_key: Optional[str] = None
