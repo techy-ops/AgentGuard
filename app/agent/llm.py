@@ -82,7 +82,7 @@ class MockAgentLLM(BaseChatModel):
             if q_match:
                 query = q_match.group(1).strip()
             else:
-                match = re.search(r"(?:for|query|search|about)\s+(?:token\s+)?([^\s'\"]+)", user_text)
+                match = re.search(r"(?:for|about)\s+(?:token\s+|key\s+)?([^\s'\"]+)", user_text)
                 query = match.group(1).strip() if match else "security"
             # Cleanup common noise words
             if query in ["emails", "email", "the"]:
