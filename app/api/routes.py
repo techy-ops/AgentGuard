@@ -282,13 +282,170 @@ async def review_approval(approval_id: str, payload: ApprovalReviewRequest):
         )
 
     new_status = ApprovalStatus.APPROVED if decision_norm == "APPROVE" else ApprovalStatus.REJECTED
-    updated = repo.review_approval(
-        approval_id=approval_id,
-        status=new_status,
-        reviewer_id=payload.reviewer_id.strip(),
-        comment=payload.comment
+    try:
+        updated = repo.review_approval(
+            approval_id=approval_id,
+            status=new_status,
+            reviewer_id=payload.reviewer_id.strip(),
+            comment=payload.comment
+        )
+        return updated
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err)
+        )
+
+
+@router.post(
+    "/agent/approvals/{approval_id}/execute",
+    summary="Execute Human-Approved Sensitive Action",
+    description="Dispatches an approved tool action through the AgentGuard perimeter with replay and timeout protections."
+)
+async def execute_approved(approval_id: str):
+    """Execute an approved action."""
+    repo = get_repository()
+    req = repo.get_approval(approval_id)
+    if not req:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Approval request '{approval_id}' not found."
+        )
+
+    try:
+        from app.interceptor.interceptor import interceptor
+        raw_output = interceptor.execute_approved_action(approval_id)
+        try:
+            parsed_output = json.loads(raw_output)
+        except Exception:
+            parsed_output = raw_output
+
+        return {
+            "status": "executed",
+            "approval_id": approval_id,
+            "tool_name": req.tool_name,
+            "output": parsed_output
+        }
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err)
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to execute approved action: {str(exc)}"
+        )
+
+
+class ResumeAgentPayload(BaseModel):
+    """Payload to resume conversational agent flow after human approval."""
+    approval_id: str = Field(..., description="ID of the reviewed approval request")
+    prompt: Optional[str] = Field(default=None, description="Optional continuation prompt")
+
+
+@router.post(
+    "/agent/resume",
+    response_model=AgentRunResponse,
+    summary="Resume Agent Workflow Post-Approval",
+    description="Resumes agent workflow by injecting approved tool output and synthesizing final response."
+)
+async def resume_agent(payload: ResumeAgentPayload):
+    """Resume agent conversation after human review."""
+    repo = get_repository()
+    req = repo.get_approval(payload.approval_id)
+    if not req:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Approval request '{payload.approval_id}' not found."
+        )
+
+    start_time = time.perf_counter()
+    from app.agent.llm import get_chat_model
+    from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+
+    # Fail closed on timeout
+    if req.status == ApprovalStatus.TIMED_OUT:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Approval request '{payload.approval_id}' has timed out and expired."
+        )
+
+    if req.status == ApprovalStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Approval request '{payload.approval_id}' is still pending review."
+        )
+
+    if req.status == ApprovalStatus.REJECTED:
+        rejection_msg = (
+            f"Security Notice: Action '{req.tool_name}' was REJECTED by human operator "
+            f"'{req.reviewer_id}'. Reason: {req.review_comment or 'Not authorized'}."
+        )
+        llm = get_chat_model()
+        tool_msg = ToolMessage(
+            content=json.dumps({"status": "rejected", "message": rejection_msg}),
+            name=req.tool_name,
+            tool_call_id=req.call_id
+        )
+        agent_reply = llm.invoke([
+            HumanMessage(content=payload.prompt or f"Action {req.tool_name}"),
+            tool_msg
+        ])
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+        return AgentRunResponse(
+            status="rejected",
+            agent_id=req.agent_id,
+            session_id=req.session_id,
+            prompt=payload.prompt or f"Resumed after {req.tool_name} review",
+            response=agent_reply.content,
+            tools_executed=[
+                ToolExecutionItem(
+                    tool_name=req.tool_name,
+                    tool_call_id=req.call_id,
+                    output=json.dumps({"status": "rejected", "reason": req.review_comment})
+                )
+            ],
+            total_messages=3,
+            execution_time_ms=elapsed_ms
+        )
+
+    # Status is APPROVED or EXECUTED
+    from app.interceptor.interceptor import interceptor
+    if req.status == ApprovalStatus.APPROVED:
+        tool_output = interceptor.execute_approved_action(payload.approval_id)
+    else:
+        tool_output = req.execution_result or "Action already executed."
+
+    llm = get_chat_model()
+    tool_msg = ToolMessage(
+        content=tool_output,
+        name=req.tool_name,
+        tool_call_id=req.call_id
     )
-    return updated
+    agent_reply = llm.invoke([
+        HumanMessage(content=payload.prompt or f"Action {req.tool_name}"),
+        tool_msg
+    ])
+    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+    return AgentRunResponse(
+        status="success",
+        agent_id=req.agent_id,
+        session_id=req.session_id,
+        prompt=payload.prompt or f"Resumed after {req.tool_name} approval",
+        response=agent_reply.content,
+        tools_executed=[
+            ToolExecutionItem(
+                tool_name=req.tool_name,
+                tool_call_id=req.call_id,
+                output=tool_output
+            )
+        ],
+        total_messages=3,
+        execution_time_ms=elapsed_ms
+    )
 
 
 @router.get(
