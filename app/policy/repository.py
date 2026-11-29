@@ -203,6 +203,22 @@ class PolicyRepository:
                 )
             """)
 
+            # 9. [PHASE 3.1] Agent Behavioral Profiles table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS behavioral_profiles (
+                    agent_id TEXT PRIMARY KEY,
+                    sample_count INTEGER NOT NULL,
+                    tool_distribution_json TEXT,
+                    avg_calls_per_session REAL,
+                    feature_means_json TEXT,
+                    feature_stds_json TEXT,
+                    feature_names_json TEXT,
+                    model_path TEXT,
+                    last_trained_at TEXT NOT NULL,
+                    metadata_json TEXT
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
