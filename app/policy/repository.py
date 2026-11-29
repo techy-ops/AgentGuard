@@ -153,6 +153,25 @@ class PolicyRepository:
                 )
             """)
 
+            # 7. [PHASE 2.3] Tool Response Security Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS tool_response_security_logs (
+                    id TEXT PRIMARY KEY,
+                    call_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT,
+                    tool_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    is_threat INTEGER NOT NULL,
+                    overall_severity TEXT NOT NULL,
+                    findings_count INTEGER NOT NULL,
+                    findings_json TEXT NOT NULL,
+                    original_hash TEXT NOT NULL,
+                    explanation TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
@@ -801,6 +820,108 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    def save_response_security_log(
+        self,
+        result: Any,
+        context: Any,
+    ) -> str:
+        """Persist tool response security inspection records safely without raw payloads."""
+        rec_id = f"resp-{uuid.uuid4().hex[:12]}"
+        call_id = getattr(context, "call_id", "unknown")
+        agent_id = getattr(context, "agent_id", "agentguard-agent")
+        session_id = getattr(context, "session_id", None)
+        tool_name = getattr(context, "tool_name", "unknown")
+        now_ts = datetime.now(timezone.utc).isoformat()
+
+        action_val = result.action.value if hasattr(result.action, "value") else str(result.action)
+        sev_val = result.overall_severity.value if hasattr(result.overall_severity, "value") else str(result.overall_severity)
+        findings_safe = [f.safe_dict() for f in getattr(result, "findings", [])]
+
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO tool_response_security_logs (
+                    id, call_id, agent_id, session_id, tool_name,
+                    action, is_threat, overall_severity, findings_count,
+                    findings_json, original_hash, explanation, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                rec_id,
+                call_id,
+                agent_id,
+                session_id,
+                tool_name,
+                action_val,
+                1 if result.is_threat else 0,
+                sev_val,
+                len(findings_safe),
+                json.dumps(findings_safe),
+                result.original_hash,
+                result.explanation,
+                now_ts
+            ))
+            conn.commit()
+
+        logger.info(
+            "Logged tool response security inspection id=%s, tool=%s, action=%s, severity=%s",
+            rec_id,
+            tool_name,
+            action_val,
+            sev_val
+        )
+        return rec_id
+
+    def get_response_security_logs(
+        self,
+        limit: int = 50,
+        action: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        session_id: Optional[str] = None,
+        severity: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve historical tool response inspection logs."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM tool_response_security_logs WHERE 1=1"
+            params: List[Any] = []
+
+            if action:
+                query += " AND action = ?"
+                params.append(action.lower())
+            if tool_name:
+                query += " AND tool_name = ?"
+                params.append(tool_name)
+            if session_id:
+                query += " AND session_id = ?"
+                params.append(session_id)
+            if severity:
+                query += " AND overall_severity = ?"
+                params.append(severity.lower())
+
+            query += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(limit)
+
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "call_id": row["call_id"],
+                    "agent_id": row["agent_id"],
+                    "session_id": row["session_id"],
+                    "tool_name": row["tool_name"],
+                    "action": row["action"],
+                    "is_threat": bool(row["is_threat"]),
+                    "overall_severity": row["overall_severity"],
+                    "findings_count": row["findings_count"],
+                    "findings": json.loads(row["findings_json"]) if row["findings_json"] else [],
+                    "original_hash": row["original_hash"],
+                    "explanation": row["explanation"],
+                    "timestamp": row["timestamp"],
+                }
+                for row in rows
+            ]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -811,6 +932,7 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS audit_logs")
             cursor.execute("DROP TABLE IF EXISTS prompt_security_logs")
             cursor.execute("DROP TABLE IF EXISTS sensitive_data_logs")
+            cursor.execute("DROP TABLE IF EXISTS tool_response_security_logs")
             conn.commit()
         self.init_db()
 
