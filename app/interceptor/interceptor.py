@@ -386,6 +386,18 @@ class SecurityInterceptor:
                 elapsed_ms
             )
 
+            # If post-execution response has findings, evaluate post-execution risk
+            if getattr(settings, "risk_engine_enabled", True) and isinstance(raw_result, str):
+                try:
+                    post_risk = risk_engine.assess(context, response_text=raw_result)
+                    if len(post_risk.contributing_factors) > (len(risk_assessment.contributing_factors) if risk_assessment else 0):
+                        get_repository().save_risk_assessment(post_risk)
+                        curr_risk_score = post_risk.risk_score
+                        curr_risk_level = post_risk.risk_level.value
+                        curr_risk_explanation = post_risk.explanation
+                except Exception as r_exc:
+                    logger.debug("Post-execution risk assessment: %s", r_exc)
+
             safe_arguments = (
                 sensitive_detector.mask_arguments(context.arguments)
                 if getattr(settings, "sensitive_data_detection_enabled", True)
@@ -404,7 +416,10 @@ class SecurityInterceptor:
                 execution_status=exec_status,
                 output_summary=output_summary,
                 error_message="Tool response blocked due to security violations" if is_blocked_response else None,
-                execution_duration_ms=elapsed_ms
+                execution_duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                risk_explanation=curr_risk_explanation,
             ))
             return final_result
 
@@ -429,7 +444,10 @@ class SecurityInterceptor:
                 decision_reason=decision.reason,
                 execution_status="FAILED",
                 error_message=str(exec_exc),
-                execution_duration_ms=elapsed_ms
+                execution_duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                risk_explanation=curr_risk_explanation,
             ))
 
             return json.dumps({
@@ -524,7 +542,29 @@ class SecurityInterceptor:
                 else approval.arguments
             )
 
-            # Record audit log
+            # Record audit log with contextual risk
+            appr_risk_score = None
+            appr_risk_level = None
+            appr_risk_explanation = None
+            if getattr(settings, "risk_engine_enabled", True):
+                try:
+                    from app.risk_engine.engine import risk_engine
+                    from app.interceptor.models import ToolCallContext
+                    appr_ctx = ToolCallContext(
+                        call_id=approval.call_id,
+                        agent_id=approval.agent_id,
+                        session_id=approval.session_id,
+                        tool_name=approval.tool_name,
+                        arguments=approval.arguments,
+                    )
+                    appr_risk = risk_engine.assess(appr_ctx, response_text=final_result)
+                    repo.save_risk_assessment(appr_risk)
+                    appr_risk_score = appr_risk.risk_score
+                    appr_risk_level = appr_risk.risk_level.value
+                    appr_risk_explanation = appr_risk.explanation
+                except Exception as r_exc:
+                    logger.debug("Failed assessing approved action risk: %s", r_exc)
+
             audit_store.record(AuditLogRecord(
                 call_id=approval.call_id,
                 agent_id=approval.agent_id,
@@ -536,7 +576,10 @@ class SecurityInterceptor:
                 decision_reason=f"Human approved by {approval.reviewer_id}: {approval.review_comment or 'Authorized'}",
                 execution_status="SUCCESS",
                 output_summary=output_summary,
-                execution_duration_ms=elapsed_ms
+                execution_duration_ms=elapsed_ms,
+                risk_score=appr_risk_score,
+                risk_level=appr_risk_level,
+                risk_explanation=appr_risk_explanation,
             ))
             return final_result
 
