@@ -311,6 +311,89 @@ class SecurityInterceptor:
         finally:
             _interceptor_token.reset(token)
 
+    def execute_approved_action(self, approval_id: str) -> str:
+        """Execute an action that has received human operator approval.
+
+        Enforces:
+        - Must be in APPROVED status.
+        - Must not be TIMED_OUT, REJECTED, or PENDING.
+        - Replay prevention: cannot execute an already EXECUTED approval.
+        - Token-authorized execution through AgentGuard perimeter.
+        """
+        from app.policy.repository import get_repository
+        from app.policy.models import ApprovalStatus
+        from app.agent.adapter import _execute_tool_implementation
+
+        repo = get_repository()
+        approval = repo.get_approval(approval_id)
+        if not approval:
+            raise ValueError(f"Approval request '{approval_id}' not found.")
+
+        # Fail-closed checks on status and timeout
+        if approval.status == ApprovalStatus.TIMED_OUT:
+            raise ValueError(f"Approval request '{approval_id}' has timed out and cannot be executed.")
+        if approval.status == ApprovalStatus.REJECTED:
+            raise ValueError(f"Approval request '{approval_id}' was rejected by human operator. Execution forbidden.")
+        if approval.status == ApprovalStatus.PENDING:
+            raise ValueError(f"Approval request '{approval_id}' is still pending review. Cannot execute without authorization.")
+        if approval.status == ApprovalStatus.EXECUTED:
+            raise ValueError(f"Replay attack prevented: Approval '{approval_id}' has already been executed.")
+        if approval.status != ApprovalStatus.APPROVED:
+            raise ValueError(f"Invalid approval status '{approval.status.value}'.")
+
+        # Set authorized execution token
+        token = _interceptor_token.set(approval.call_id)
+        start_time = time.perf_counter()
+        logger.info(
+            "INTERCEPTION [APPROVED_EXECUTION] | approval_id=%s | tool=%s | operator=%s",
+            approval.id,
+            approval.tool_name,
+            approval.reviewer_id,
+        )
+
+        try:
+            raw_result = _execute_tool_implementation(approval.tool_name, approval.arguments)
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            output_summary = raw_result[:200] + "..." if len(raw_result) > 200 else raw_result
+
+            # Mark approval as EXECUTED in SQLite
+            repo.mark_approval_executed(approval_id, output_summary)
+
+            # Record audit log
+            audit_store.record(AuditLogRecord(
+                call_id=approval.call_id,
+                agent_id=approval.agent_id,
+                session_id=approval.session_id,
+                tool_name=approval.tool_name,
+                arguments=approval.arguments,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                decision=InterceptionStatus.ALLOW,
+                decision_reason=f"Human approved by {approval.reviewer_id}: {approval.review_comment or 'Authorized'}",
+                execution_status="SUCCESS",
+                output_summary=output_summary,
+                execution_duration_ms=elapsed_ms
+            ))
+            return raw_result
+
+        except Exception as exec_exc:
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            audit_store.record(AuditLogRecord(
+                call_id=approval.call_id,
+                agent_id=approval.agent_id,
+                session_id=approval.session_id,
+                tool_name=approval.tool_name,
+                arguments=approval.arguments,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                decision=InterceptionStatus.ALLOW,
+                decision_reason=f"Failed executing approved tool: {str(exec_exc)}",
+                execution_status="FAILED",
+                error_message=str(exec_exc),
+                execution_duration_ms=elapsed_ms
+            ))
+            raise exec_exc
+        finally:
+            _interceptor_token.reset(token)
+
     def intercept_call(
         self,
         tool_name: str,

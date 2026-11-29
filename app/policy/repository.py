@@ -382,14 +382,46 @@ class PolicyRepository:
             ]
 
     # Approval management
+    def _row_to_approval(self, row) -> ApprovalRequest:
+        status_val = row["status"]
+        requested_dt = datetime.fromisoformat(row["requested_at"])
+        timeout_sec = row["timeout_seconds"] if "timeout_seconds" in row.keys() and row["timeout_seconds"] else 300
+        now_dt = datetime.now(timezone.utc)
+
+        # Fail-closed timeout transition: PENDING requests expire after timeout_seconds
+        if status_val == ApprovalStatus.PENDING.value and (now_dt - requested_dt).total_seconds() > timeout_sec:
+            status_val = ApprovalStatus.TIMED_OUT.value
+            with self._get_connection() as conn:
+                conn.cursor().execute("UPDATE approvals SET status = ? WHERE id = ?", (status_val, row["id"]))
+                conn.commit()
+
+        return ApprovalRequest(
+            id=row["id"],
+            call_id=row["call_id"],
+            agent_id=row["agent_id"],
+            session_id=row["session_id"],
+            tool_name=row["tool_name"],
+            arguments=json.loads(row["arguments_json"]),
+            status=ApprovalStatus(status_val),
+            reason=row["reason"],
+            requested_at=row["requested_at"],
+            reviewed_at=row["reviewed_at"],
+            reviewer_id=row["reviewer_id"],
+            review_comment=row["review_comment"],
+            executed_at=row["executed_at"] if "executed_at" in row.keys() else None,
+            execution_result=row["execution_result"] if "execution_result" in row.keys() else None,
+            timeout_seconds=timeout_sec
+        )
+
     def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest:
         with self._lock, self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO approvals (
                     id, call_id, agent_id, session_id, tool_name, arguments_json,
-                    status, reason, requested_at, reviewed_at, reviewer_id, review_comment
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, reason, requested_at, reviewed_at, reviewer_id, review_comment,
+                    executed_at, execution_result, timeout_seconds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 approval.id,
                 approval.call_id,
@@ -402,7 +434,10 @@ class PolicyRepository:
                 approval.requested_at,
                 approval.reviewed_at,
                 approval.reviewer_id,
-                approval.review_comment
+                approval.review_comment,
+                approval.executed_at,
+                approval.execution_result,
+                approval.timeout_seconds
             ))
             conn.commit()
         return approval
@@ -414,20 +449,7 @@ class PolicyRepository:
             row = cursor.fetchone()
             if not row:
                 return None
-            return ApprovalRequest(
-                id=row["id"],
-                call_id=row["call_id"],
-                agent_id=row["agent_id"],
-                session_id=row["session_id"],
-                tool_name=row["tool_name"],
-                arguments=json.loads(row["arguments_json"]),
-                status=ApprovalStatus(row["status"]),
-                reason=row["reason"],
-                requested_at=row["requested_at"],
-                reviewed_at=row["reviewed_at"],
-                reviewer_id=row["reviewer_id"],
-                review_comment=row["review_comment"]
-            )
+            return self._row_to_approval(row)
 
     def list_approvals(self, status: Optional[str] = None) -> List[ApprovalRequest]:
         with self._lock, self._get_connection() as conn:
@@ -437,23 +459,7 @@ class PolicyRepository:
             else:
                 cursor.execute("SELECT * FROM approvals ORDER BY requested_at DESC")
             rows = cursor.fetchall()
-            return [
-                ApprovalRequest(
-                    id=row["id"],
-                    call_id=row["call_id"],
-                    agent_id=row["agent_id"],
-                    session_id=row["session_id"],
-                    tool_name=row["tool_name"],
-                    arguments=json.loads(row["arguments_json"]),
-                    status=ApprovalStatus(row["status"]),
-                    reason=row["reason"],
-                    requested_at=row["requested_at"],
-                    reviewed_at=row["reviewed_at"],
-                    reviewer_id=row["reviewer_id"],
-                    review_comment=row["review_comment"]
-                )
-                for row in rows
-            ]
+            return [self._row_to_approval(row) for row in rows]
 
     def review_approval(
         self,
@@ -463,6 +469,13 @@ class PolicyRepository:
         comment: Optional[str] = None
     ) -> Optional[ApprovalRequest]:
         """Update approval with human reviewer decision."""
+        # Check if already timed out
+        existing = self.get_approval(approval_id)
+        if not existing:
+            return None
+        if existing.status == ApprovalStatus.TIMED_OUT:
+            raise ValueError(f"Approval request '{approval_id}' has timed out and cannot be reviewed.")
+
         with self._lock, self._get_connection() as conn:
             cursor = conn.cursor()
             now_str = datetime.now(timezone.utc).isoformat()
@@ -471,6 +484,19 @@ class PolicyRepository:
                 SET status = ?, reviewed_at = ?, reviewer_id = ?, review_comment = ?
                 WHERE id = ?
             """, (status.value, now_str, reviewer_id, comment, approval_id))
+            conn.commit()
+        return self.get_approval(approval_id)
+
+    def mark_approval_executed(self, approval_id: str, result_summary: str) -> Optional[ApprovalRequest]:
+        """Record execution outcome for an approved request."""
+        now_str = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE approvals
+                SET status = ?, executed_at = ?, execution_result = ?
+                WHERE id = ?
+            """, (ApprovalStatus.EXECUTED.value, now_str, result_summary, approval_id))
             conn.commit()
         return self.get_approval(approval_id)
 
