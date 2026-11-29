@@ -1,6 +1,7 @@
-"""AgentGuard Security Interceptor.
+"""AgentGuard Security Interceptor (Phase 1.3).
 
-Enforces that every tool invocation is inspected, authorized, logged, and audited.
+Enforces that every tool invocation is inspected, evaluated against policies,
+logged, audited, and gated if sensitive.
 Prevents direct bypass of the security perimeter using thread/task-local context tokens.
 """
 
@@ -19,7 +20,7 @@ from app.interceptor.models import (
     AuditLogRecord,
 )
 from app.interceptor.audit import audit_store
-from app.interceptor.policy import BasePolicy, DefaultAllowPolicy
+from app.interceptor.policy import BasePolicy
 
 logger = logging.getLogger("agentguard.interceptor")
 
@@ -56,11 +57,18 @@ class SecurityInterceptor:
     """Security Interceptor Gateway presiding between LangGraph and MCP Tools."""
 
     def __init__(self):
-        self._policies: List[BasePolicy] = [DefaultAllowPolicy()]
+        # Lazy load PolicyEngine to prevent circular imports
+        try:
+            from app.policy.engine import get_policy_engine
+            self._policies: List[BasePolicy] = [get_policy_engine()]
+        except Exception:
+            from app.interceptor.policy import DefaultAllowPolicy
+            self._policies: List[BasePolicy] = [DefaultAllowPolicy()]
 
     def register_policy(self, policy: BasePolicy) -> None:
         """Add a security policy to the evaluation pipeline."""
-        self._policies.append(policy)
+        # Insert custom policies before the default engine
+        self._policies.insert(0, policy)
         logger.info("Registered security policy: %s", policy.__class__.__name__)
 
     def remove_policy(self, policy_class) -> None:
@@ -68,22 +76,27 @@ class SecurityInterceptor:
         self._policies = [p for p in self._policies if not isinstance(p, policy_class)]
 
     def clear_policies(self) -> None:
-        """Reset policy pipeline to default allow."""
-        self._policies = [DefaultAllowPolicy()]
+        """Reset policy pipeline to the core PolicyEngine."""
+        try:
+            from app.policy.engine import get_policy_engine
+            self._policies = [get_policy_engine()]
+        except Exception:
+            from app.interceptor.policy import DefaultAllowPolicy
+            self._policies = [DefaultAllowPolicy()]
 
     def intercept_and_execute(
         self,
         context: ToolCallContext,
         executor: Callable[[Dict[str, Any]], str]
     ) -> str:
-        """Inspect, authorize, log, and execute a tool call request.
+        """Inspect, authorize, evaluate policies, log, and execute a tool call request.
 
         Args:
             context: Captured metadata (agent_id, session_id, tool_name, arguments, timestamp).
             executor: The callable executing the underlying tool implementation.
 
         Returns:
-            JSON string containing either the tool output or a structured error/blocked payload.
+            JSON string containing tool output, blocked violation, or approval requirement payload.
         """
         start_time = time.perf_counter()
 
@@ -104,10 +117,11 @@ class SecurityInterceptor:
         try:
             for policy in self._policies:
                 pol_decision = policy.evaluate(context)
-                if pol_decision.status == InterceptionStatus.BLOCK:
-                    decision = pol_decision
-                    break
-                elif pol_decision.status == InterceptionStatus.ERROR:
+                if pol_decision.status in (
+                    InterceptionStatus.BLOCK,
+                    InterceptionStatus.REQUIRE_APPROVAL,
+                    InterceptionStatus.ERROR
+                ):
                     decision = pol_decision
                     break
                 elif pol_decision.modified_arguments:
@@ -172,13 +186,72 @@ class SecurityInterceptor:
                 "tool_name": context.tool_name
             }, indent=2)
 
-        # 3. Authorized execution: set authorization token and execute
+        # 3. Handle REQUIRE_APPROVAL decision
+        if decision.status == InterceptionStatus.REQUIRE_APPROVAL:
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            approval_id = f"appr-{uuid.uuid4().hex[:8]}"
+
+            # Persist to SQLite approval queue
+            try:
+                from app.policy.repository import get_repository
+                from app.policy.models import ApprovalRequest, ApprovalStatus
+                approval_req = ApprovalRequest(
+                    id=approval_id,
+                    call_id=context.call_id,
+                    agent_id=context.agent_id,
+                    session_id=context.session_id,
+                    tool_name=context.tool_name,
+                    arguments=context.arguments,
+                    status=ApprovalStatus.PENDING,
+                    reason=decision.reason or "Sensitive action mandates human operator approval."
+                )
+                get_repository().create_approval(approval_req)
+            except Exception as repo_exc:
+                logger.error("Failed to create approval request in repository: %s", repo_exc)
+
+            logger.warning(
+                "INTERCEPTION [REQUIRE_APPROVAL] | approval_id=%s | call_id=%s | tool=%s | reason=%s",
+                approval_id,
+                context.call_id,
+                context.tool_name,
+                decision.reason
+            )
+
+            audit_store.record(AuditLogRecord(
+                call_id=context.call_id,
+                agent_id=context.agent_id,
+                session_id=context.session_id,
+                tool_name=context.tool_name,
+                arguments=context.arguments,
+                timestamp=context.timestamp,
+                decision=InterceptionStatus.REQUIRE_APPROVAL,
+                decision_reason=decision.reason,
+                execution_status="PENDING_APPROVAL",
+                output_summary=f"Approval pending ID: {approval_id}",
+                execution_duration_ms=elapsed_ms
+            ))
+
+            return json.dumps({
+                "status": "requires_approval",
+                "approval_id": approval_id,
+                "call_id": context.call_id,
+                "agent_id": context.agent_id,
+                "session_id": context.session_id,
+                "tool_name": context.tool_name,
+                "arguments": context.arguments,
+                "reason": decision.reason or "Action requires human approval.",
+                "message": (
+                    f"Sensitive action '{context.tool_name}' has been paused pending human approval. "
+                    f"Approval ID: {approval_id}"
+                )
+            }, indent=2)
+
+        # 4. Authorized execution: set authorization token and execute
         token = _interceptor_token.set(context.call_id)
         try:
             raw_result = executor(context.arguments)
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
-            # Summarize output for audit log
             output_summary = raw_result[:200] + "..." if len(raw_result) > 200 else raw_result
 
             logger.info(

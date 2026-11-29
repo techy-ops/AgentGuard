@@ -52,11 +52,24 @@ class MockAgentLLM(BaseChatModel):
         if isinstance(last_msg, ToolMessage):
             tool_name = getattr(last_msg, "name", "tool")
             content = last_msg.content
-            final_text = (
-                f"Successfully completed execution of '{tool_name}'.\n"
-                f"Result summary:\n{content}\n\n"
-                "AgentGuard has processed the operation securely."
-            )
+            if "requires_approval" in content:
+                final_text = (
+                    f"Notice: The operation '{tool_name}' involves a sensitive action and requires human approval.\n"
+                    f"Execution is paused. Details: {content}\n\n"
+                    "Please have an authorized supervisor review the approval request."
+                )
+            elif "blocked" in content or "SECURITY_POLICY_VIOLATION" in content:
+                final_text = (
+                    f"Security Alert: The operation '{tool_name}' was blocked by AgentGuard policy.\n"
+                    f"Details: {content}\n\n"
+                    "The requested operation cannot be performed due to security policy restrictions."
+                )
+            else:
+                final_text = (
+                    f"Successfully completed execution of '{tool_name}'.\n"
+                    f"Result summary:\n{content}\n\n"
+                    "AgentGuard has processed the operation securely."
+                )
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=final_text))])
 
         # Case 2: Inspect user prompt to trigger appropriate tool call
