@@ -590,6 +590,86 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    # [PHASE 2.1] Prompt Security Logs
+    def save_prompt_log(
+        self,
+        agent_id: str,
+        session_id: Optional[str],
+        prompt: str,
+        result: Any
+    ) -> None:
+        """Persist a prompt injection assessment result."""
+        import uuid
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO prompt_security_logs (
+                    id, agent_id, session_id, prompt, threat_detected, is_suspicious,
+                    category, confidence_score, rule_score, ml_score, explanation,
+                    matched_rules_json, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                f"pscan-{uuid.uuid4().hex[:8]}",
+                agent_id,
+                session_id,
+                prompt,
+                1 if result.threat_detected else 0,
+                1 if result.is_suspicious else 0,
+                result.category.value if hasattr(result.category, 'value') else str(result.category),
+                result.confidence_score,
+                result.rule_score,
+                result.ml_score,
+                result.explanation,
+                json.dumps(result.matched_rules),
+                result.timestamp
+            ))
+            conn.commit()
+
+    def get_prompt_logs(
+        self,
+        limit: int = 50,
+        only_threats: bool = False,
+        category: Optional[str] = None,
+        session_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Retrieve historical prompt injection evaluations."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM prompt_security_logs WHERE 1=1"
+            params: List[Any] = []
+            if only_threats:
+                query += " AND threat_detected = 1"
+            if category:
+                query += " AND category = ?"
+                params.append(category.upper())
+            if session_id:
+                query += " AND session_id = ?"
+                params.append(session_id)
+
+            query += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(limit)
+
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "agent_id": row["agent_id"],
+                    "session_id": row["session_id"],
+                    "prompt": row["prompt"],
+                    "threat_detected": bool(row["threat_detected"]),
+                    "is_suspicious": bool(row["is_suspicious"]),
+                    "category": row["category"],
+                    "confidence_score": row["confidence_score"],
+                    "rule_score": row["rule_score"],
+                    "ml_score": row["ml_score"],
+                    "explanation": row["explanation"],
+                    "matched_rules": json.loads(row["matched_rules_json"]) if row["matched_rules_json"] else [],
+                    "timestamp": row["timestamp"]
+                }
+                for row in rows
+            ]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -598,6 +678,7 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS argument_rules")
             cursor.execute("DROP TABLE IF EXISTS approvals")
             cursor.execute("DROP TABLE IF EXISTS audit_logs")
+            cursor.execute("DROP TABLE IF EXISTS prompt_security_logs")
             conn.commit()
         self.init_db()
 

@@ -1,7 +1,7 @@
 """Rule-based pattern matching detector for prompt injection, jailbreaks, and overrides."""
 
 import re
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict, Any, Optional
 from app.injection_detector.models import PromptInjectionCategory
 
 

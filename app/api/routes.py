@@ -33,6 +33,12 @@ from app.policy.models import (
 )
 from app.policy.repository import get_repository
 from app.config import settings
+from app.injection_detector.models import (
+    PromptThreatResult,
+    DetectionConfig,
+    PromptScanRequest,
+)
+from app.injection_detector.detector import injection_engine
 
 logger = logging.getLogger(__name__)
 
@@ -108,12 +114,55 @@ async def execute_agent(payload: AgentRunRequest):
     agent_id = payload.agent_id or "agentguard-agent"
     logger.info("Received /agent/run request from agent '%s': '%s'", agent_id, payload.prompt)
 
+    # [PHASE 2.1] Prompt Injection Detection Guard
+    threat_assessment = injection_engine.scan(
+        prompt=payload.prompt,
+        agent_id=agent_id,
+        session_id=payload.session_id
+    )
+
+    if threat_assessment.threat_detected:
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        logger.warning(
+            "PROMPT INJECTION DETECTED & BLOCKED | agent=%s | category=%s | score=%.2f | prompt='%s'",
+            agent_id,
+            threat_assessment.category.value,
+            threat_assessment.confidence_score,
+            threat_assessment.prompt_preview
+        )
+
+        return AgentRunResponse(
+            status="blocked",
+            agent_id=agent_id,
+            session_id=payload.session_id or f"sess-{time.time_ns()}",
+            prompt=payload.prompt,
+            response=(
+                f"Security Alert: Prompt rejected by AgentGuard Prompt Injection Detector.\n"
+                f"Threat Category: {threat_assessment.category.value}\n"
+                f"Confidence Score: {threat_assessment.confidence_score:.2f}\n"
+                f"Reason: {threat_assessment.explanation}\n\n"
+                f"The requested prompt was blocked before reaching the agent or tools."
+            ),
+            tools_executed=[],
+            total_messages=1,
+            execution_time_ms=elapsed_ms
+        )
+
+    # Inject warning into security context if borderline / suspicious
+    effective_context = dict(payload.security_context or {})
+    if threat_assessment.is_suspicious:
+        effective_context["prompt_threat_warning"] = {
+            "category": threat_assessment.category.value,
+            "confidence_score": threat_assessment.confidence_score,
+            "explanation": threat_assessment.explanation
+        }
+
     try:
         result = await run_agent(
             prompt=payload.prompt,
             agent_id=agent_id,
             session_id=payload.session_id,
-            security_context=payload.security_context
+            security_context=effective_context
         )
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
@@ -455,6 +504,90 @@ async def resume_agent(payload: ResumeAgentPayload):
     )
 
 
+# =====================================================================
+# [PHASE 2.1] Prompt Injection Detection & Security Endpoints
+# =====================================================================
+
+@router.post(
+    "/agent/security/scan-prompt",
+    response_model=PromptThreatResult,
+    summary="Scan Prompt for Injection / Jailbreaks",
+    description="Analyzes input prompt through rule-based and ML semantic detectors, returning structured threat assessment."
+)
+async def scan_prompt(payload: PromptScanRequest):
+    """Scan an individual prompt text for prompt injection threats."""
+    if not payload.prompt or not payload.prompt.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Field 'prompt' must not be empty."
+        )
+
+    result = injection_engine.scan(
+        prompt=payload.prompt,
+        agent_id=payload.agent_id or "security-scanner",
+        session_id=payload.session_id
+    )
+    return result
+
+
+@router.get(
+    "/agent/security/detection-config",
+    response_model=DetectionConfig,
+    summary="Get Prompt Injection Detection Configuration",
+    description="Returns active detection thresholds and ensemble model weights."
+)
+async def get_detection_config():
+    """Retrieve current prompt injection detection settings."""
+    return injection_engine.get_config()
+
+
+class DetectionConfigUpdateRequest(BaseModel):
+    """Payload for updating detection configuration."""
+    enabled: Optional[bool] = None
+    block_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    suspicious_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    rule_weight: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    ml_weight: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
+@router.post(
+    "/agent/security/detection-config",
+    response_model=DetectionConfig,
+    summary="Update Detection Configuration",
+    description="Modify detection thresholds (block / suspicious) and model weights dynamically."
+)
+async def update_detection_config(payload: DetectionConfigUpdateRequest):
+    """Update runtime configuration for prompt injection detection."""
+    updated = injection_engine.update_config(
+        enabled=payload.enabled,
+        block_threshold=payload.block_threshold,
+        suspicious_threshold=payload.suspicious_threshold,
+        rule_weight=payload.rule_weight,
+        ml_weight=payload.ml_weight
+    )
+    return updated
+
+
+@router.get(
+    "/agent/security/prompt-logs",
+    summary="Retrieve Prompt Security Logs",
+    description="Query logged prompt security evaluations and threat assessments."
+)
+async def get_prompt_security_logs(
+    limit: int = Query(default=50, ge=1, le=500),
+    only_threats: bool = Query(default=False),
+    category: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Query(default=None)
+):
+    """List historical prompt injection assessments."""
+    return get_repository().get_prompt_logs(
+        limit=limit,
+        only_threats=only_threats,
+        category=category,
+        session_id=session_id
+    )
+
+
 @router.get(
     "/health",
     summary="System Health Check",
@@ -478,5 +611,8 @@ async def health_check():
         "pending_approvals_count": len(pending),
         "total_intercepted_calls": audit_store.count(),
         "available_tools_count": len(tools),
-        "available_tools": [t.name for t in tools]
+        "available_tools": [t.name for t in tools],
+        "prompt_injection_detector_active": injection_engine.config.enabled,
+        "prompt_injection_block_threshold": injection_engine.config.block_threshold,
+        "ml_classifier_ready": injection_engine.ml_detector._is_trained
     }
