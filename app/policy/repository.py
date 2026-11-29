@@ -185,6 +185,24 @@ class PolicyRepository:
                 )
             """)
 
+            # 8. [PHASE 2.4] Contextual Risk Assessments table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS contextual_risk_assessments (
+                    id TEXT PRIMARY KEY,
+                    call_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT,
+                    tool_name TEXT NOT NULL,
+                    risk_score INTEGER NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    factors_json TEXT NOT NULL,
+                    explanation TEXT NOT NULL,
+                    metadata_json TEXT,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
@@ -578,8 +596,9 @@ class PolicyRepository:
                 INSERT OR REPLACE INTO audit_logs (
                     call_id, agent_id, session_id, tool_name, arguments_json,
                     timestamp, decision, decision_reason, execution_status,
-                    output_summary, error_message, execution_duration_ms, intercepted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    output_summary, error_message, execution_duration_ms, intercepted,
+                    risk_score, risk_level, risk_explanation
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 record.call_id,
                 record.agent_id,
@@ -593,7 +612,10 @@ class PolicyRepository:
                 record.output_summary,
                 record.error_message,
                 record.execution_duration_ms,
-                1 if record.intercepted else 0
+                1 if record.intercepted else 0,
+                record.risk_score,
+                record.risk_level,
+                record.risk_explanation,
             ))
             conn.commit()
 
@@ -636,7 +658,10 @@ class PolicyRepository:
                     output_summary=row["output_summary"],
                     error_message=row["error_message"],
                     execution_duration_ms=row["execution_duration_ms"],
-                    intercepted=bool(row["intercepted"])
+                    intercepted=bool(row["intercepted"]),
+                    risk_score=row["risk_score"] if "risk_score" in row.keys() else None,
+                    risk_level=row["risk_level"] if "risk_level" in row.keys() else None,
+                    risk_explanation=row["risk_explanation"] if "risk_explanation" in row.keys() else None,
                 )
                 for row in rows
             ]
