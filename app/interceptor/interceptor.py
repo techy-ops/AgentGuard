@@ -110,6 +110,65 @@ class SecurityInterceptor:
         )
 
         # 1. Evaluate policies
+        # 2. Run sensitive data detection before execution
+        detection_result = None
+        from app.config import settings
+        from app.sensitive_detector.detector import SensitiveDataDetector
+        if settings.sensitive_data_detection_enabled:
+            # Scan arguments for sensitive data
+            detector = SensitiveDataDetector()
+            detection_result = detector.scan_arguments(context.arguments)
+            # Determine severity thresholds
+            severity_map = {"low": 1, "medium": 2, "high": 3}
+            block_sev = severity_map.get(settings.sensitive_data_block_threshold.lower(), 3)
+            alert_sev = severity_map.get(settings.sensitive_data_alert_threshold.lower(), 2)
+            max_match_sev = max((severity_map.get(m.severity.value, 1) for m in detection_result.matches), default=0)
+            if detection_result.threat_detected and max_match_sev >= block_sev:
+                # Block execution due to sensitive data detection
+                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                logger.warning(
+                    "INTERCEPTION [SENSITIVE_DATA_BLOCK] | call_id=%s | tool=%s | severity=%s",
+                    context.call_id,
+                    context.tool_name,
+                    max_match_sev,
+                )
+                # Record audit (reuse audit_store)
+                audit_store.record(AuditLogRecord(
+                    call_id=context.call_id,
+                    agent_id=context.agent_id,
+                    session_id=context.session_id,
+                    tool_name=context.tool_name,
+                    arguments=context.arguments,
+                    timestamp=context.timestamp,
+                    decision=InterceptionStatus.BLOCK,
+                    decision_reason="Sensitive data detected; blocked by policy.",
+                    execution_status="BLOCKED",
+                    error_message="Sensitive data detection blocked execution.",
+                    execution_duration_ms=elapsed_ms,
+                ))
+                # Persist sensitive data log
+                from app.policy.repository import get_repository
+                get_repository().save_sensitive_log(detection_result, context)
+                return json.dumps({
+                    "status": "blocked",
+                    "error": "SENSITIVE_DATA_DETECTED",
+                    "reason": "Sensitive data detected and blocked.",
+                    "call_id": context.call_id,
+                    "tool_name": context.tool_name,
+                    "matches": [m.dict() for m in detection_result.matches],
+                }, indent=2)
+            elif detection_result.threat_detected and max_match_sev >= alert_sev:
+                # Add warning info but continue execution
+                logger.info(
+                    "INTERCEPTION [SENSITIVE_DATA_ALERT] | call_id=%s | tool=%s | severity=%s",
+                    context.call_id,
+                    context.tool_name,
+                    max_match_sev,
+                )
+                # Persist log (non-blocking)
+                from app.policy.repository import get_repository
+                get_repository().save_sensitive_log(detection_result, context)
+
         decision = InterceptionDecision(
             status=InterceptionStatus.ALLOW,
             reason="Authorized by default policy"

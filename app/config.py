@@ -49,3 +49,8 @@ def setup_logging():
     logging.basicConfig(level=level, format=log_format)
     # Ensure third party logs don't drown application logs
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+
+    # [PHASE 2.2] Sensitive Data Detection Settings
+    sensitive_data_detection_enabled: bool = True
+    sensitive_data_block_threshold: str = "high"
+    sensitive_data_alert_threshold: str = "medium"
