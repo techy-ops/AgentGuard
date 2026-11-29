@@ -1,4 +1,4 @@
-"""In-memory audit log store for intercepted tool operations."""
+"""In-memory and persistent SQLite audit log store for intercepted tool operations."""
 
 import logging
 from typing import List, Optional
@@ -16,9 +16,16 @@ class AuditStore:
         self._lock = Lock()
 
     def record(self, entry: AuditLogRecord) -> None:
-        """Append an audit log record and emit structured log."""
+        """Append an audit log record, save to SQLite, and emit structured log."""
         with self._lock:
             self._records.append(entry)
+
+        # Persist to SQLite
+        try:
+            from app.policy.repository import get_repository
+            get_repository().save_audit_log(entry)
+        except Exception as exc:
+            logger.debug("Could not persist audit record to SQLite: %s", exc)
 
         # Emit structured log output
         log_msg = (
@@ -29,7 +36,7 @@ class AuditStore:
         if entry.decision_reason:
             log_msg += f" | reason={entry.decision_reason}"
 
-        if entry.execution_status == "BLOCKED":
+        if entry.execution_status in ("BLOCKED", "PENDING_APPROVAL"):
             logger.warning(log_msg)
         elif entry.execution_status == "ERROR":
             logger.error(log_msg)
@@ -55,7 +62,7 @@ class AuditStore:
             return list(filtered[-limit:])
 
     def clear(self) -> None:
-        """Clear all audit records (primarily for testing)."""
+        """Clear in-memory audit records (primarily for testing)."""
         with self._lock:
             self._records.clear()
 
