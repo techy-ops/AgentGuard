@@ -21,6 +21,8 @@ from app.interceptor.models import (
 )
 from app.interceptor.audit import audit_store
 from app.interceptor.policy import BasePolicy
+from app.config import settings
+from app.sensitive_detector.detector import sensitive_detector
 
 logger = logging.getLogger("agentguard.interceptor")
 
