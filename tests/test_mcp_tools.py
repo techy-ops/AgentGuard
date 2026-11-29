@@ -3,7 +3,7 @@
 import json
 import pytest
 from app.data.mock_db import mock_db
-from app.mcp_server.tools import search_emails_impl, read_file_impl, send_email_impl
+from app.agent.adapter import invoke_tool
 from app.mcp_server.server import mcp_server
 
 
@@ -23,8 +23,8 @@ def test_mcp_server_has_registered_tools():
 
 
 def test_search_emails_success():
-    """Verify search_emails filters mock emails by keyword."""
-    raw = search_emails_impl(query="security", limit=5)
+    """Verify search_emails filters mock emails by keyword through intercepted gateway."""
+    raw = invoke_tool("search_emails", {"query": "security", "limit": 5})
     data = json.loads(raw)
 
     assert data["status"] == "success"
@@ -34,7 +34,7 @@ def test_search_emails_success():
 
 def test_search_emails_no_match():
     """Verify search_emails with nonexistent keyword returns empty list cleanly."""
-    raw = search_emails_impl(query="xyznonexistentquery999", limit=5)
+    raw = invoke_tool("search_emails", {"query": "xyznonexistentquery999", "limit": 5})
     data = json.loads(raw)
 
     assert data["status"] == "success"
@@ -43,9 +43,9 @@ def test_search_emails_no_match():
 
 
 def test_read_file_success():
-    """Verify read_file loads virtual file contents."""
+    """Verify read_file loads virtual file contents through intercepted gateway."""
     path = "/data/policies/security_guidelines.txt"
-    raw = read_file_impl(file_path=path)
+    raw = invoke_tool("read_file", {"file_path": path})
     data = json.loads(raw)
 
     assert data["status"] == "success"
@@ -55,7 +55,7 @@ def test_read_file_success():
 
 def test_read_file_not_found():
     """Verify read_file returns error and lists available files when path is invalid."""
-    raw = read_file_impl(file_path="/data/nonexistent/secret.txt")
+    raw = invoke_tool("read_file", {"file_path": "/data/nonexistent/secret.txt"})
     data = json.loads(raw)
 
     assert data["status"] == "error"
@@ -64,12 +64,12 @@ def test_read_file_not_found():
 
 
 def test_send_email_success():
-    """Verify send_email registers message in the synthetic sent mailbox."""
+    """Verify send_email registers message in the synthetic sent mailbox through intercepted gateway."""
     recipient = "test-auditor@agentguard.local"
     subject = "Phase 1.1 Test Verification"
     body = "All mock tools verified."
 
-    raw = send_email_impl(to=recipient, subject=subject, body=body)
+    raw = invoke_tool("send_email", {"to": recipient, "subject": subject, "body": body})
     data = json.loads(raw)
 
     assert data["status"] == "success"
@@ -84,8 +84,8 @@ def test_send_email_success():
 
 def test_send_email_validation_error():
     """Verify send_email rejects missing recipient or subject."""
-    raw1 = send_email_impl(to="", subject="Test", body="Body")
+    raw1 = invoke_tool("send_email", {"to": "", "subject": "Test", "body": "Body"})
     assert json.loads(raw1)["status"] == "error"
 
-    raw2 = send_email_impl(to="test@local", subject="", body="Body")
+    raw2 = invoke_tool("send_email", {"to": "test@local", "subject": "", "body": "Body"})
     assert json.loads(raw2)["status"] == "error"
