@@ -1,0 +1,45 @@
+import logging
+import os
+from typing import Optional
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application configuration loaded from environment and .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
+
+    app_name: str = "AgentGuard"
+    app_env: str = "development"
+    api_host: str = "0.0.0.0"
+    api_port: int = 8000
+    log_level: str = "INFO"
+
+    # LLM Settings
+    openai_api_key: Optional[str] = None
+    agent_model: str = "gpt-4o-mini"
+    agent_temperature: float = 0.0
+    mock_llm_mode: bool = False
+
+    @property
+    def is_mock_llm(self) -> bool:
+        """Returns True if mock mode is forced or no OpenAI API key is configured."""
+        if self.mock_llm_mode:
+            return True
+        return not bool(self.openai_api_key and self.openai_api_key.strip())
+
+
+settings = Settings()
+
+
+def setup_logging():
+    """Configure structured logging for AgentGuard."""
+    log_format = "%(asctime)s | %(levelname)-8s | %(name)s:%(lineno)d | %(message)s"
+    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    logging.basicConfig(level=level, format=log_format)
+    # Ensure third party logs don't drown application logs
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
