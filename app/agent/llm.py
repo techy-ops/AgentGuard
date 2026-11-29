@@ -100,8 +100,8 @@ class MockAgentLLM(BaseChatModel):
         # Check for read_file trigger
         elif any(keyword in user_text for keyword in ["read file", "read_file", "view file", "file content", "/data/"]):
             # Extract file path if present
-            path_match = re.search(r"(/[\w./-]+\.\w+)", user_text)
-            file_path = path_match.group(1) if path_match else "/data/policies/security_guidelines.txt"
+            path_match = re.search(r"(/[\w./-]+)", user_text)
+            file_path = path_match.group(1).rstrip(".") if path_match else "/data/policies/security_guidelines.txt"
 
             tool_call = {
                 "name": "read_file",
