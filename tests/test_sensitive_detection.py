@@ -117,8 +117,8 @@ def test_credit_card_luhn_validation_and_false_positive_rejection():
     matches_valid = detector.scan_text(f"Paid with card {valid_card}")
     assert any(m.category == SensitiveDataCategory.CREDIT_CARD for m in matches_valid)
 
-    # Invalid number of digits or invalid Luhn checksum (e.g. random 16 digits)
-    invalid_card = "4000-0000-0000-0002"  # Fails Luhn check
+    # Invalid number of digits or invalid Luhn checksum (e.g. fails Luhn check)
+    invalid_card = "4000-0000-0000-0001"  # Fails Luhn check
     assert not luhn_checksum_is_valid(invalid_card)
     matches_invalid = detector.scan_text(f"Reference number is {invalid_card}")
     assert not any(m.category == SensitiveDataCategory.CREDIT_CARD for m in matches_invalid)
@@ -274,7 +274,7 @@ def test_sensitive_data_logs_persistence():
         agent_id="auditor-agent",
         session_id="sess-db-sens",
         tool_name="read_file",
-        arguments={"secret": "AKIA1234567890EXAMPLE"}
+        arguments={"secret": "AKIAIOSFODNN7EXAMPLE"}
     )
 
     res = detector.scan_arguments(ctx.arguments)
@@ -290,7 +290,7 @@ def test_sensitive_data_logs_persistence():
     assert record["data_type"] == "api_key"
     assert record["severity"] == "high"
     # Never persist raw secret
-    assert "AKIA1234567890EXAMPLE" not in record["masked_value"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in record["masked_value"]
     assert len(record["value_hash"]) == 64
 
 
