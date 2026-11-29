@@ -81,9 +81,9 @@ async def test_agent_invokes_read_file():
 
 @pytest.mark.asyncio
 async def test_agent_invokes_send_email():
-    """Verify LangGraph agent automatically selects and executes send_email."""
+    """Verify LangGraph agent executes send_email when pre-authorized."""
     prompt = "Please send email to dev-lead@agentguard.local about deployment"
-    result = await run_agent(prompt)
+    result = await run_agent(prompt, agent_id="admin-agent")
 
     assert result["status"] == "success"
     assert len(result["tools_executed"]) >= 1
@@ -92,6 +92,21 @@ async def test_agent_invokes_send_email():
     assert executed["tool_name"] == "send_email"
     assert "sent-" in executed["output"]
     assert len(mock_db.get_sent_emails()) == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_send_email_triggers_approval():
+    """Verify standard agent invoking send_email is paused pending approval."""
+    prompt = "Please send email to dev-lead@agentguard.local about deployment"
+    result = await run_agent(prompt, agent_id="standard-agent")
+
+    assert result["status"] == "success"
+    assert len(result["tools_executed"]) >= 1
+
+    executed = result["tools_executed"][0]
+    assert executed["tool_name"] == "send_email"
+    assert "requires_approval" in executed["output"]
+    assert "requires human approval" in result["response"].lower()
 
 
 @pytest.mark.asyncio

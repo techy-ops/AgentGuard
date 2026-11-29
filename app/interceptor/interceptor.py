@@ -112,17 +112,17 @@ class SecurityInterceptor:
         # 1. Evaluate policies
         decision = InterceptionDecision(
             status=InterceptionStatus.ALLOW,
-            reason="Pre-evaluation pass"
+            reason="Authorized by default policy"
         )
         try:
             for policy in self._policies:
                 pol_decision = policy.evaluate(context)
+                decision = pol_decision
                 if pol_decision.status in (
                     InterceptionStatus.BLOCK,
                     InterceptionStatus.REQUIRE_APPROVAL,
                     InterceptionStatus.ERROR
                 ):
-                    decision = pol_decision
                     break
                 elif pol_decision.modified_arguments:
                     context.arguments = pol_decision.modified_arguments
