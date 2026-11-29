@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     agent_temperature: float = 0.0
     mock_llm_mode: bool = False
 
+    # [PHASE 2.1] Prompt Injection Detection Settings
+    prompt_injection_detection_enabled: bool = True
+    prompt_injection_threshold: float = 0.70
+    prompt_injection_suspicious_threshold: float = 0.40
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
