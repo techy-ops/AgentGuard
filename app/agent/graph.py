@@ -3,11 +3,12 @@
 Implements the ReAct cycle:
 START -> agent node -> conditional edge (tool calls? -> tools node -> agent node) -> END
 
-Modularly designed so AgentGuard's Phase 1.2 security interceptors can
-inspect tool calls directly before execution.
+In Phase 1.2, every tool execution routes through the Security Interception Layer,
+carrying agent_id, session_id, tool_name, arguments, and timestamp.
 """
 
 import json
+import uuid
 import logging
 from typing import Dict, Any, List, Optional, Literal
 from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage, AIMessage
@@ -33,9 +34,12 @@ def create_agent_graph():
         return {"messages": [response]}
 
     def call_tools_node(state: AgentState) -> Dict[str, Any]:
-        """Tools node: executes pending tool calls through the adapter gateway."""
+        """Tools node: executes pending tool calls through the Security Interceptor gateway."""
         last_message = state["messages"][-1]
         tool_messages: List[ToolMessage] = []
+
+        agent_id = state.get("agent_id", "agentguard-agent")
+        session_id = state.get("session_id", "sess-default")
         security_ctx = state.get("security_context")
 
         if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
@@ -43,15 +47,19 @@ def create_agent_graph():
             return {"messages": []}
 
         for call in last_message.tool_calls:
-            call_id = call.get("id", "call_default")
+            call_id = call.get("id", f"call-{uuid.uuid4().hex[:8]}")
             tool_name = call.get("name", "")
             tool_args = call.get("args", {})
 
-            logger.info("Agent executing tool: '%s' (ID: %s)", tool_name, call_id)
+            logger.info("Routing tool '%s' (call_id=%s) through Interceptor", tool_name, call_id)
+
             result_str = invoke_tool(
                 tool_name=tool_name,
                 arguments=tool_args,
-                context=security_ctx
+                context=security_ctx,
+                agent_id=agent_id,
+                session_id=session_id,
+                call_id=call_id
             )
 
             tool_messages.append(
@@ -106,11 +114,17 @@ def parse_message_for_response(msg: BaseMessage) -> Dict[str, Any]:
 
 async def run_agent(
     prompt: str,
+    agent_id: str = "agentguard-agent",
+    session_id: Optional[str] = None,
     security_context: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """Execute the LangGraph agent for a user prompt and return structured execution summary."""
+    active_session_id = session_id or f"sess-{uuid.uuid4().hex[:8]}"
+
     initial_state: AgentState = {
         "messages": [HumanMessage(content=prompt)],
+        "agent_id": agent_id,
+        "session_id": active_session_id,
         "security_context": security_context or {}
     }
 
@@ -132,6 +146,8 @@ async def run_agent(
 
     return {
         "status": "success",
+        "agent_id": agent_id,
+        "session_id": active_session_id,
         "prompt": prompt,
         "response": final_response,
         "tools_executed": tools_executed,

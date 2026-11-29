@@ -4,11 +4,15 @@ Exposes the three mock tools over the Model Context Protocol (MCP):
 - search_emails
 - read_file
 - send_email
+
+Every tool call through this server is strictly routed through the AgentGuard
+Security Interception Layer before execution.
 """
 
 import sys
 import logging
 from fastmcp import FastMCP
+from app.interceptor.interceptor import interceptor
 from app.mcp_server.tools import (
     search_emails_impl,
     read_file_impl,
@@ -29,7 +33,13 @@ mcp_server = FastMCP(
 )
 def search_emails(query: str, limit: int = 5) -> str:
     """Search mock emails by query string."""
-    return search_emails_impl(query=query, limit=limit)
+    return interceptor.intercept_call(
+        tool_name="search_emails",
+        arguments={"query": query, "limit": limit},
+        executor=lambda args: search_emails_impl(query=args["query"], limit=args["limit"]),
+        agent_id="mcp-client",
+        session_id="mcp-session"
+    )
 
 
 @mcp_server.tool(
@@ -38,7 +48,13 @@ def search_emails(query: str, limit: int = 5) -> str:
 )
 def read_file(file_path: str) -> str:
     """Read virtual file content."""
-    return read_file_impl(file_path=file_path)
+    return interceptor.intercept_call(
+        tool_name="read_file",
+        arguments={"file_path": file_path},
+        executor=lambda args: read_file_impl(file_path=args["file_path"]),
+        agent_id="mcp-client",
+        session_id="mcp-session"
+    )
 
 
 @mcp_server.tool(
@@ -47,7 +63,13 @@ def read_file(file_path: str) -> str:
 )
 def send_email(to: str, subject: str, body: str) -> str:
     """Send synthetic email."""
-    return send_email_impl(to=to, subject=subject, body=body)
+    return interceptor.intercept_call(
+        tool_name="send_email",
+        arguments={"to": to, "subject": subject, "body": body},
+        executor=lambda args: send_email_impl(to=args["to"], subject=args["subject"], body=args["body"]),
+        agent_id="mcp-client",
+        session_id="mcp-session"
+    )
 
 
 def get_registered_tools():

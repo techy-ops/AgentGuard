@@ -11,8 +11,11 @@ class AgentState(TypedDict):
 
     Attributes:
         messages: Sequence of chat messages appended incrementally.
-        security_context: Modular metadata dictionary ready for Phase 1.2
-                          security policies and interception attributes.
+        agent_id: Identifier of the invoking AI agent.
+        session_id: Active session or trace identifier.
+        security_context: Security metadata and caller identity dictionary.
     """
     messages: Annotated[Sequence[BaseMessage], add_messages]
+    agent_id: str
+    session_id: str
     security_context: Optional[Dict[str, Any]]
