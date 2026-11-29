@@ -78,9 +78,23 @@ class PolicyRepository:
                     requested_at TEXT NOT NULL,
                     reviewed_at TEXT,
                     reviewer_id TEXT,
-                    review_comment TEXT
+                    review_comment TEXT,
+                    executed_at TEXT,
+                    execution_result TEXT,
+                    timeout_seconds INTEGER DEFAULT 300
                 )
             """)
+
+            # Add migration columns if existing table
+            for col, col_def in [
+                ("executed_at", "TEXT"),
+                ("execution_result", "TEXT"),
+                ("timeout_seconds", "INTEGER DEFAULT 300")
+            ]:
+                try:
+                    cursor.execute(f"ALTER TABLE approvals ADD COLUMN {col} {col_def}")
+                except Exception:
+                    pass
 
             # 4. Persistent Audit Logs table
             cursor.execute("""
