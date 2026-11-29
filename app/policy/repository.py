@@ -1,0 +1,544 @@
+"""Persistent SQLite repository for AgentGuard policies, approvals, and audit records."""
+
+import json
+import sqlite3
+import logging
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timezone
+from threading import Lock
+
+from app.config import settings
+from app.policy.models import (
+    PolicyRule,
+    PolicyDecisionType,
+    ArgumentRule,
+    ApprovalRequest,
+    ApprovalStatus,
+)
+from app.interceptor.models import AuditLogRecord, InterceptionStatus
+
+logger = logging.getLogger("agentguard.repository")
+
+
+class PolicyRepository:
+    """Thread-safe SQLite storage for security policies, argument rules, and approval requests."""
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or settings.database_path
+        self._lock = Lock()
+        self.init_db()
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def init_db(self) -> None:
+        """Create tables if they do not exist and seed default policy fixtures."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+
+            # 1. Policies table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS policies (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    description TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # 2. Argument Rules table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS argument_rules (
+                    id TEXT PRIMARY KEY,
+                    tool_name TEXT NOT NULL,
+                    argument_name TEXT NOT NULL,
+                    rule_type TEXT NOT NULL,
+                    rule_config TEXT NOT NULL,
+                    description TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # 3. Approvals table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS approvals (
+                    id TEXT PRIMARY KEY,
+                    call_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    requested_at TEXT NOT NULL,
+                    reviewed_at TEXT,
+                    reviewer_id TEXT,
+                    review_comment TEXT
+                )
+            """)
+
+            # 4. Persistent Audit Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    call_id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    decision_reason TEXT,
+                    execution_status TEXT NOT NULL,
+                    output_summary TEXT,
+                    error_message TEXT,
+                    execution_duration_ms REAL NOT NULL,
+                    intercepted INTEGER NOT NULL
+                )
+            """)
+
+            conn.commit()
+
+        # Seed defaults if empty
+        self._seed_default_rules()
+
+    def _seed_default_rules(self) -> None:
+        """Populate initial baseline policies and deterministic argument rules."""
+        if self.count_policies() > 0:
+            return
+
+        logger.info("Seeding default AgentGuard security policies and argument rules into SQLite database.")
+
+        # Default Tool Policies:
+        # search_emails: ALLOW for all agents
+        # read_file: ALLOW for all agents (subject to argument validation)
+        # send_email: REQUIRE_APPROVAL for all agents (sensitive external action)
+        default_policies = [
+            PolicyRule(
+                id="pol-default-search",
+                agent_id="*",
+                tool_name="search_emails",
+                decision=PolicyDecisionType.ALLOW,
+                reason="Standard read-only search is permitted.",
+                description="Default search policy"
+            ),
+            PolicyRule(
+                id="pol-default-read",
+                agent_id="*",
+                tool_name="read_file",
+                decision=PolicyDecisionType.ALLOW,
+                reason="File access allowed within authorized virtual boundaries.",
+                description="Default file read policy"
+            ),
+            PolicyRule(
+                id="pol-default-send",
+                agent_id="*",
+                tool_name="send_email",
+                decision=PolicyDecisionType.REQUIRE_APPROVAL,
+                reason="Sending emails is an external side-effect and requires human supervisor approval.",
+                description="Sensitive action policy: send_email"
+            ),
+            # Specific restricted-agent policy example (pre-configured)
+            PolicyRule(
+                id="pol-restricted-send",
+                agent_id="restricted-agent",
+                tool_name="send_email",
+                decision=PolicyDecisionType.BLOCK,
+                reason="Restricted agent is strictly prohibited from sending emails.",
+                description="Block send_email for restricted-agent"
+            ),
+            PolicyRule(
+                id="pol-restricted-read",
+                agent_id="restricted-agent",
+                tool_name="read_file",
+                decision=PolicyDecisionType.BLOCK,
+                reason="Restricted agent is not permitted to access virtual files.",
+                description="Block read_file for restricted-agent"
+            ),
+        ]
+
+        for pol in default_policies:
+            self.add_policy(pol)
+
+        # Default Argument Validation Rules:
+        # read_file -> file_path: path traversal disallowed, must start with /data/
+        # send_email -> to: must be valid email and not blacklisted domain
+        # search_emails -> query: max length 150 chars, no injection strings
+        default_arg_rules = [
+            ArgumentRule(
+                id="arg-read-file-path",
+                tool_name="read_file",
+                argument_name="file_path",
+                rule_type="path_safety",
+                rule_config={
+                    "disallowed_patterns": ["..", "../", "..\\", "/etc/", "C:\\Windows"],
+                    "allowed_prefix": "/data/"
+                },
+                description="Disallow path traversal and constrain to /data/ virtual directory."
+            ),
+            ArgumentRule(
+                id="arg-send-email-to",
+                tool_name="send_email",
+                argument_name="to",
+                rule_type="email_domain",
+                rule_config={
+                    "disallowed_domains": ["evil.com", "attacker.local", "blacklisted.net", "malicious.org"]
+                },
+                description="Validate recipient email format and forbid malicious domains."
+            ),
+            ArgumentRule(
+                id="arg-send-email-subject",
+                tool_name="send_email",
+                argument_name="subject",
+                rule_type="not_empty",
+                rule_config={},
+                description="Ensure subject line is not empty or blank."
+            ),
+            ArgumentRule(
+                id="arg-search-query-length",
+                tool_name="search_emails",
+                argument_name="query",
+                rule_type="max_length",
+                rule_config={"max_length": 150},
+                description="Enforce maximum query character length of 150."
+            ),
+            ArgumentRule(
+                id="arg-search-limit-range",
+                tool_name="search_emails",
+                argument_name="limit",
+                rule_type="range",
+                rule_config={"min": 1, "max": 50},
+                description="Enforce search limit between 1 and 50."
+            )
+        ]
+
+        for rule in default_arg_rules:
+            self.add_argument_rule(rule)
+
+    def count_policies(self) -> int:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM policies")
+            return cursor.fetchone()[0]
+
+    def add_policy(self, rule: PolicyRule) -> PolicyRule:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO policies (id, agent_id, tool_name, decision, reason, description, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                rule.id,
+                rule.agent_id,
+                rule.tool_name,
+                rule.decision.value,
+                rule.reason,
+                rule.description,
+                rule.created_at
+            ))
+            conn.commit()
+        return rule
+
+    def get_policies(
+        self,
+        agent_id: Optional[str] = None,
+        tool_name: Optional[str] = None
+    ) -> List[PolicyRule]:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM policies WHERE 1=1"
+            params = []
+            if agent_id:
+                query += " AND (agent_id = ? OR agent_id = '*')"
+                params.append(agent_id)
+            if tool_name:
+                query += " AND (tool_name = ? OR tool_name = '*')"
+                params.append(tool_name)
+            query += " ORDER BY created_at DESC"
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                PolicyRule(
+                    id=row["id"],
+                    agent_id=row["agent_id"],
+                    tool_name=row["tool_name"],
+                    decision=PolicyDecisionType(row["decision"]),
+                    reason=row["reason"],
+                    description=row["description"],
+                    created_at=row["created_at"]
+                )
+                for row in rows
+            ]
+
+    def find_matching_policy(self, agent_id: str, tool_name: str) -> Optional[PolicyRule]:
+        """Find the most specific matching policy rule for an agent and tool.
+
+        Precedence order:
+        1. Exact (agent_id, tool_name)
+        2. Exact agent_id, wildcard tool ('*')
+        3. Wildcard agent ('*'), exact tool_name
+        4. Global wildcard ('*', '*')
+        """
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM policies
+                WHERE (agent_id = ? AND tool_name = ?)
+                   OR (agent_id = ? AND tool_name = '*')
+                   OR (agent_id = '*' AND tool_name = ?)
+                   OR (agent_id = '*' AND tool_name = '*')
+            """, (agent_id, tool_name, agent_id, tool_name))
+            rows = cursor.fetchall()
+            if not rows:
+                return None
+
+            # Sort by specificity
+            def specificity(row):
+                score = 0
+                if row["agent_id"] == agent_id:
+                    score += 2
+                if row["tool_name"] == tool_name:
+                    score += 2
+                return score
+
+            best_row = max(rows, key=specificity)
+            return PolicyRule(
+                id=best_row["id"],
+                agent_id=best_row["agent_id"],
+                tool_name=best_row["tool_name"],
+                decision=PolicyDecisionType(best_row["decision"]),
+                reason=best_row["reason"],
+                description=best_row["description"],
+                created_at=best_row["created_at"]
+            )
+
+    def delete_policy(self, policy_id: str) -> bool:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM policies WHERE id = ?", (policy_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def add_argument_rule(self, rule: ArgumentRule) -> ArgumentRule:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO argument_rules (id, tool_name, argument_name, rule_type, rule_config, description, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                rule.id,
+                rule.tool_name,
+                rule.argument_name,
+                rule.rule_type,
+                json.dumps(rule.rule_config),
+                rule.description,
+                rule.created_at
+            ))
+            conn.commit()
+        return rule
+
+    def get_argument_rules(self, tool_name: str) -> List[ArgumentRule]:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM argument_rules WHERE tool_name = ?", (tool_name,))
+            rows = cursor.fetchall()
+            return [
+                ArgumentRule(
+                    id=row["id"],
+                    tool_name=row["tool_name"],
+                    argument_name=row["argument_name"],
+                    rule_type=row["rule_type"],
+                    rule_config=json.loads(row["rule_config"]),
+                    description=row["description"],
+                    created_at=row["created_at"]
+                )
+                for row in rows
+            ]
+
+    # Approval management
+    def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO approvals (
+                    id, call_id, agent_id, session_id, tool_name, arguments_json,
+                    status, reason, requested_at, reviewed_at, reviewer_id, review_comment
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                approval.id,
+                approval.call_id,
+                approval.agent_id,
+                approval.session_id,
+                approval.tool_name,
+                json.dumps(approval.arguments),
+                approval.status.value,
+                approval.reason,
+                approval.requested_at,
+                approval.reviewed_at,
+                approval.reviewer_id,
+                approval.review_comment
+            ))
+            conn.commit()
+        return approval
+
+    def get_approval(self, approval_id: str) -> Optional[ApprovalRequest]:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return ApprovalRequest(
+                id=row["id"],
+                call_id=row["call_id"],
+                agent_id=row["agent_id"],
+                session_id=row["session_id"],
+                tool_name=row["tool_name"],
+                arguments=json.loads(row["arguments_json"]),
+                status=ApprovalStatus(row["status"]),
+                reason=row["reason"],
+                requested_at=row["requested_at"],
+                reviewed_at=row["reviewed_at"],
+                reviewer_id=row["reviewer_id"],
+                review_comment=row["review_comment"]
+            )
+
+    def list_approvals(self, status: Optional[str] = None) -> List[ApprovalRequest]:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            if status:
+                cursor.execute("SELECT * FROM approvals WHERE status = ? ORDER BY requested_at DESC", (status.upper(),))
+            else:
+                cursor.execute("SELECT * FROM approvals ORDER BY requested_at DESC")
+            rows = cursor.fetchall()
+            return [
+                ApprovalRequest(
+                    id=row["id"],
+                    call_id=row["call_id"],
+                    agent_id=row["agent_id"],
+                    session_id=row["session_id"],
+                    tool_name=row["tool_name"],
+                    arguments=json.loads(row["arguments_json"]),
+                    status=ApprovalStatus(row["status"]),
+                    reason=row["reason"],
+                    requested_at=row["requested_at"],
+                    reviewed_at=row["reviewed_at"],
+                    reviewer_id=row["reviewer_id"],
+                    review_comment=row["review_comment"]
+                )
+                for row in rows
+            ]
+
+    def review_approval(
+        self,
+        approval_id: str,
+        status: ApprovalStatus,
+        reviewer_id: str,
+        comment: Optional[str] = None
+    ) -> Optional[ApprovalRequest]:
+        """Update approval with human reviewer decision."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            now_str = datetime.now(timezone.utc).isoformat()
+            cursor.execute("""
+                UPDATE approvals
+                SET status = ?, reviewed_at = ?, reviewer_id = ?, review_comment = ?
+                WHERE id = ?
+            """, (status.value, now_str, reviewer_id, comment, approval_id))
+            conn.commit()
+        return self.get_approval(approval_id)
+
+    # Persistent Audit Log Storage
+    def save_audit_log(self, record: AuditLogRecord) -> None:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO audit_logs (
+                    call_id, agent_id, session_id, tool_name, arguments_json,
+                    timestamp, decision, decision_reason, execution_status,
+                    output_summary, error_message, execution_duration_ms, intercepted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                record.call_id,
+                record.agent_id,
+                record.session_id,
+                record.tool_name,
+                json.dumps(record.arguments),
+                record.timestamp,
+                record.decision.value,
+                record.decision_reason,
+                record.execution_status,
+                record.output_summary,
+                record.error_message,
+                record.execution_duration_ms,
+                1 if record.intercepted else 0
+            ))
+            conn.commit()
+
+    def get_audit_logs(
+        self,
+        session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        limit: int = 100
+    ) -> List[AuditLogRecord]:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM audit_logs WHERE 1=1"
+            params = []
+            if session_id:
+                query += " AND session_id = ?"
+                params.append(session_id)
+            if agent_id:
+                query += " AND agent_id = ?"
+                params.append(agent_id)
+            if tool_name:
+                query += " AND tool_name = ?"
+                params.append(tool_name)
+            query += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(limit)
+
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                AuditLogRecord(
+                    call_id=row["call_id"],
+                    agent_id=row["agent_id"],
+                    session_id=row["session_id"],
+                    tool_name=row["tool_name"],
+                    arguments=json.loads(row["arguments_json"]),
+                    timestamp=row["timestamp"],
+                    decision=InterceptionStatus(row["decision"]),
+                    decision_reason=row["decision_reason"],
+                    execution_status=row["execution_status"],
+                    output_summary=row["output_summary"],
+                    error_message=row["error_message"],
+                    execution_duration_ms=row["execution_duration_ms"],
+                    intercepted=bool(row["intercepted"])
+                )
+                for row in rows
+            ]
+
+    def reset_db(self) -> None:
+        """Drop tables and re-initialize with fresh defaults (for test isolation)."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DROP TABLE IF EXISTS policies")
+            cursor.execute("DROP TABLE IF EXISTS argument_rules")
+            cursor.execute("DROP TABLE IF EXISTS approvals")
+            cursor.execute("DROP TABLE IF EXISTS audit_logs")
+            conn.commit()
+        self.init_db()
+
+
+# Global repository singleton
+_repository = PolicyRepository()
+
+
+def get_repository() -> PolicyRepository:
+    """Access global PolicyRepository instance."""
+    return _repository

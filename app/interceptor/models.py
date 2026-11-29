@@ -10,6 +10,7 @@ class InterceptionStatus(str, Enum):
     """Possible outcomes of security interception evaluation."""
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
+    REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
     ERROR = "ERROR"
 
 
