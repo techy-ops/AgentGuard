@@ -305,9 +305,28 @@ class SecurityInterceptor:
             raw_result = executor(context.arguments)
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
-            # Response sensitive data scanning and redaction
+            # Tool Response Security Inspection (Phase 2.3 & 2.2)
             final_result = raw_result
-            if getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
+            is_blocked_response = False
+            if getattr(settings, "response_inspection_enabled", True) and isinstance(raw_result, str):
+                insp_result = response_inspector.inspect_response(
+                    response_text=raw_result,
+                    tool_name=context.tool_name,
+                    session_id=context.session_id,
+                )
+                if insp_result.findings:
+                    get_repository().save_response_security_log(insp_result, context)
+                    final_result = response_inspector.apply_action(raw_result, insp_result)
+                    if insp_result.action == ResponseSecurityAction.BLOCK:
+                        is_blocked_response = True
+                    logger.info(
+                        "INTERCEPTION [RESPONSE_INSPECTED] | call_id=%s | tool=%s | action=%s | findings=%d",
+                        context.call_id,
+                        context.tool_name,
+                        insp_result.action.value,
+                        len(insp_result.findings),
+                    )
+            elif getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
                 resp_detection = sensitive_detector.scan_response(raw_result, context.tool_name)
                 if resp_detection.threat_detected:
                     get_repository().save_sensitive_log(
@@ -331,8 +350,10 @@ class SecurityInterceptor:
 
             output_summary = final_result[:200] + "..." if len(final_result) > 200 else final_result
 
+            exec_status = "BLOCKED" if is_blocked_response else "SUCCESS"
             logger.info(
-                "INTERCEPTION [SUCCESS] | call_id=%s | tool=%s | duration=%.2fms",
+                "INTERCEPTION [%s] | call_id=%s | tool=%s | duration=%.2fms",
+                exec_status,
                 context.call_id,
                 context.tool_name,
                 elapsed_ms
@@ -351,10 +372,11 @@ class SecurityInterceptor:
                 tool_name=context.tool_name,
                 arguments=safe_arguments,
                 timestamp=context.timestamp,
-                decision=InterceptionStatus.ALLOW,
-                decision_reason=decision.reason,
-                execution_status="SUCCESS",
+                decision=InterceptionStatus.BLOCK if is_blocked_response else InterceptionStatus.ALLOW,
+                decision_reason="Tool response blocked by security inspector" if is_blocked_response else decision.reason,
+                execution_status=exec_status,
                 output_summary=output_summary,
+                error_message="Tool response blocked due to security violations" if is_blocked_response else None,
                 execution_duration_ms=elapsed_ms
             ))
             return final_result
@@ -439,7 +461,16 @@ class SecurityInterceptor:
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
             final_result = raw_result
-            if getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
+            if getattr(settings, "response_inspection_enabled", True) and isinstance(raw_result, str):
+                insp_result = response_inspector.inspect_response(
+                    response_text=raw_result,
+                    tool_name=approval.tool_name,
+                    session_id=approval.session_id,
+                )
+                if insp_result.findings:
+                    repo.save_response_security_log(insp_result, approval)
+                    final_result = response_inspector.apply_action(raw_result, insp_result)
+            elif getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
                 resp_detection = sensitive_detector.scan_response(raw_result, approval.tool_name)
                 if resp_detection.threat_detected:
                     repo.save_sensitive_log(

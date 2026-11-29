@@ -44,6 +44,8 @@ from app.sensitive_detector.models import (
     SensitiveDataResult,
     DetectionConfig as SensitiveDetectionConfig,
 )
+from app.response_inspector.inspector import response_inspector
+from app.response_inspector.models import ResponseSecurityAction
 
 logger = logging.getLogger(__name__)
 
@@ -663,6 +665,84 @@ async def get_sensitive_detection_config():
     }
 
 
+class ResponseScanRequest(BaseModel):
+    """Payload to inspect a tool response string directly."""
+    response_text: str = Field(..., description="Raw text returned by a tool to inspect.")
+    tool_name: Optional[str] = Field(default="read_file", description="Tool that generated the output.")
+    force_action: Optional[str] = Field(default=None, description="Optional enforcement override: allow, flag, block, sanitize.")
+
+
+@router.post(
+    "/agent/security/response-scan",
+    summary="Scan Tool Response for Indirect Injections & Malicious Content",
+    description="Analyzes tool output for indirect prompt injections, hidden commands, role manipulation, and malicious URLs."
+)
+async def scan_tool_response(payload: ResponseScanRequest):
+    """Analyze a response string through the Phase 2.3 security inspection pipeline."""
+    force_act = None
+    if payload.force_action:
+        try:
+            force_act = ResponseSecurityAction(payload.force_action.lower())
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid force_action '{payload.force_action}'. Expected: allow, flag, block, sanitize."
+            )
+
+    result = response_inspector.inspect_response(
+        response_text=payload.response_text,
+        tool_name=payload.tool_name or "tool",
+        force_action=force_act,
+    )
+    return {
+        "action": result.action.value,
+        "is_threat": result.is_threat,
+        "is_suspicious": result.is_suspicious,
+        "overall_severity": result.overall_severity.value,
+        "explanation": result.explanation,
+        "findings": [f.safe_dict() for f in result.findings],
+        "original_hash": result.original_hash,
+        "sanitized_content": result.sanitized_content,
+    }
+
+
+@router.get(
+    "/agent/security/response-logs",
+    summary="Retrieve Tool Response Security Logs",
+    description="Query historical response security inspection records."
+)
+async def get_response_security_logs(
+    limit: int = Query(default=50, ge=1, le=500),
+    action: Optional[str] = Query(default=None),
+    tool_name: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+):
+    """List historical tool response inspection logs."""
+    return get_repository().get_response_security_logs(
+        limit=limit,
+        action=action,
+        tool_name=tool_name,
+        session_id=session_id,
+        severity=severity,
+    )
+
+
+@router.get(
+    "/agent/security/response-config",
+    summary="Get Tool Response Security Inspection Configuration",
+    description="Returns active response security settings and threshold levels."
+)
+async def get_response_security_config():
+    """Retrieve response inspector configuration."""
+    return {
+        "enabled": getattr(settings, "response_inspection_enabled", True),
+        "default_action": getattr(settings, "response_inspection_default_action", "sanitize"),
+        "block_threshold": getattr(settings, "response_inspection_block_threshold", "high"),
+        "flag_threshold": getattr(settings, "response_inspection_flag_threshold", "medium"),
+    }
+
+
 @router.get(
     "/health",
     summary="System Health Check",
@@ -693,4 +773,7 @@ async def health_check():
         "sensitive_data_detector_active": getattr(settings, "sensitive_data_detection_enabled", True),
         "sensitive_data_block_threshold": getattr(settings, "sensitive_data_block_threshold", "high"),
         "sensitive_data_alert_threshold": getattr(settings, "sensitive_data_alert_threshold", "medium"),
+        "response_inspector_active": getattr(settings, "response_inspection_enabled", True),
+        "response_inspection_default_action": getattr(settings, "response_inspection_default_action", "sanitize"),
+        "response_inspection_block_threshold": getattr(settings, "response_inspection_block_threshold", "high"),
     }
