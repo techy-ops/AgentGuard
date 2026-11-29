@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     response_inspection_block_threshold: str = "high"     # critical, high, medium, low
     response_inspection_flag_threshold: str = "medium"
 
+    # [PHASE 2.4] Contextual Risk Scoring Settings
+    risk_engine_enabled: bool = True
+    risk_low_threshold: int = 30       # 0..29 is LOW
+    risk_medium_threshold: int = 60    # 30..59 is MEDIUM
+    risk_high_threshold: int = 85      # 60..84 is HIGH, 85..100 is CRITICAL
+    risk_block_threshold: int = 85     # Risk score >= 85 maps to BLOCK
+    risk_approval_threshold: int = 60  # Risk score >= 60 maps to REQUIRE_APPROVAL
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
