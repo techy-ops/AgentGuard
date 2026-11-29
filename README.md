@@ -2,11 +2,11 @@
 
 AgentGuard is an AI Agent Security Gateway designed to govern, inspect, and enforce security policies over autonomous agent actions, tool calls, and incoming prompts.
 
-This repository implements **Phase 1: Foundation, Security Interception, Policy Engine & End-to-End Integration** (Phases 1.1 through 1.4), **Phase 2.1: Prompt Injection Detection**, and **Phase 2.2: Sensitive Data Exposure Detection**.
+This repository implements **Phase 1: Foundation, Security Interception, Policy Engine & End-to-End Integration** (Phases 1.1 through 1.4), **Phase 2.1: Prompt Injection Detection**, **Phase 2.2: Sensitive Data Exposure Detection**, and **Phase 2.3: Tool Response Security Inspection**.
 
 ---
 
-## Architecture Overview (Phase 2.2)
+## Architecture Overview (Phase 2.3)
 
 ```
                                       +-------------------------+
