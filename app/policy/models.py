@@ -19,6 +19,8 @@ class ApprovalStatus(str, Enum):
     PENDING = "PENDING"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
+    EXECUTED = "EXECUTED"
+    TIMED_OUT = "TIMED_OUT"
 
 
 class PolicyRule(BaseModel):
@@ -66,6 +68,9 @@ class ApprovalRequest(BaseModel):
     reviewed_at: Optional[str] = None
     reviewer_id: Optional[str] = None
     review_comment: Optional[str] = None
+    executed_at: Optional[str] = None
+    execution_result: Optional[str] = None
+    timeout_seconds: int = Field(default=300, description="Duration in seconds before approval expires.")
 
 
 class ApprovalReviewRequest(BaseModel):
@@ -73,6 +78,14 @@ class ApprovalReviewRequest(BaseModel):
 
     decision: str = Field(..., description="Action: 'APPROVE' or 'REJECT'")
     reviewer_id: str = Field(..., description="ID of the human operator (must not match the agent ID)")
+    comment: Optional[str] = Field(default=None, description="Operator review notes")
+
+
+class ResumeAgentRequest(BaseModel):
+    """Payload for resuming agent execution after human approval review."""
+
+    approval_id: str = Field(..., description="ID of the reviewed approval request")
+    session_id: Optional[str] = Field(default=None, description="Session ID matching the approval")
     comment: Optional[str] = Field(default=None, description="Operator review notes")
 
 
