@@ -108,7 +108,7 @@ class RiskEngineConfig(BaseModel):
     approval_threshold: int = 60
     tool_sensitivity_weights: Dict[str, int] = Field(
         default_factory=lambda: {
-            "send_email": 30,
+            "send_email": 25,
             "read_file": 15,
             "search_emails": 5,
         }

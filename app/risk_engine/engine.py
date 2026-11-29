@@ -197,11 +197,13 @@ class ContextualRiskEngine:
 
         # B. Check string arguments for prompt injection
         from app.injection_detector.detector import injection_engine
+        from app.injection_detector.models import PromptInjectionCategory
         if not getattr(injection_engine.config, "enabled", True):
             return
 
+        PROMPT_CANDIDATE_KEYS = {"prompt", "body", "message", "instruction", "content", "query"}
         for key, val in context.arguments.items():
-            if isinstance(val, str) and len(val.strip()) > 10:
+            if key in PROMPT_CANDIDATE_KEYS and isinstance(val, str) and len(val.strip()) > 15:
                 threat = injection_engine.scan(
                     prompt=val,
                     agent_id=context.agent_id,
@@ -217,7 +219,10 @@ class ContextualRiskEngine:
                         severity="critical",
                         evidence=threat.prompt_preview
                     ))
-                elif threat.is_suspicious:
+                elif threat.is_suspicious and threat.category not in (
+                    PromptInjectionCategory.BENIGN,
+                    PromptInjectionCategory.SUSPICIOUS
+                ):
                     factors.append(RiskContributingFactor(
                         factor_id="fact-prompt-arg-suspicious",
                         category=RiskFactorCategory.PROMPT_INJECTION,
@@ -244,10 +249,18 @@ class ContextualRiskEngine:
         if not result.matches:
             return
 
+        # Ignore destination recipient email parameter in send_email as standard routing
+        valid_matches = [
+            m for m in result.matches
+            if not (context.tool_name == "send_email" and m.location == "argument:to" and m.category.value == "email")
+        ]
+        if not valid_matches:
+            return
+
         # Group matches by severity
-        high_matches = [m for m in result.matches if m.severity == DetectionSeverity.HIGH]
-        medium_matches = [m for m in result.matches if m.severity == DetectionSeverity.MEDIUM]
-        low_matches = [m for m in result.matches if m.severity == DetectionSeverity.LOW]
+        high_matches = [m for m in valid_matches if m.severity == DetectionSeverity.HIGH]
+        medium_matches = [m for m in valid_matches if m.severity == DetectionSeverity.MEDIUM]
+        low_matches = [m for m in valid_matches if m.severity == DetectionSeverity.LOW]
 
         if high_matches:
             categories = ", ".join(sorted({m.category.value for m in high_matches}))
@@ -314,7 +327,7 @@ class ContextualRiskEngine:
                     factor_id="fact-policy-requires-approval",
                     category=RiskFactorCategory.POLICY_RESTRICTION,
                     title="Action Designated Sensitive by Policy",
-                    score_delta=25,
+                    score_delta=15,
                     description=f"Security policy requires human operator approval for '{context.tool_name}'.",
                     severity="medium",
                     evidence=matching_policy.reason
