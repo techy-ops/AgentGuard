@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     prompt_injection_threshold: float = 0.70
     prompt_injection_suspicious_threshold: float = 0.40
 
+    # [PHASE 2.2] Sensitive Data Detection Settings
+    sensitive_data_detection_enabled: bool = True
+    sensitive_data_block_threshold: str = "high"
+    sensitive_data_alert_threshold: str = "medium"
+
+    # [PHASE 2.3] Tool Response Security Inspection Settings
+    response_inspection_enabled: bool = True
+    response_inspection_default_action: str = "sanitize"  # allow, flag, block, sanitize
+    response_inspection_block_threshold: str = "high"     # critical, high, medium, low
+    response_inspection_flag_threshold: str = "medium"
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
@@ -49,8 +60,3 @@ def setup_logging():
     logging.basicConfig(level=level, format=log_format)
     # Ensure third party logs don't drown application logs
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
-
-    # [PHASE 2.2] Sensitive Data Detection Settings
-    sensitive_data_detection_enabled: bool = True
-    sensitive_data_block_threshold: str = "high"
-    sensitive_data_alert_threshold: str = "medium"
