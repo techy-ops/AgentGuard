@@ -131,7 +131,14 @@ class ContextualRiskEngine:
             except Exception as exc:
                 logger.error("Error evaluating tool response risk: %s", exc)
 
-        # 8. Calculate Numerical Score (0 - 100)
+        # 8. Behavioral Anomaly Detection (Phase 3.1)
+        if getattr(settings, "behavioral_profiling_enabled", True):
+            try:
+                self._evaluate_behavioral_anomaly(context, contributing_factors)
+            except Exception as exc:
+                logger.warning("Error in behavioral anomaly evaluation: %s", exc)
+
+        # 9. Calculate Numerical Score (0 - 100)
         raw_score = sum(factor.score_delta for factor in contributing_factors)
         final_score = max(0, min(100, raw_score))
 
@@ -388,6 +395,75 @@ class ContextualRiskEngine:
                 severity=finding.severity.value,
                 evidence=finding.matched_span
             ))
+
+    def _evaluate_behavioral_anomaly(
+        self,
+        context: ToolCallContext,
+        factors: List[RiskContributingFactor]
+    ) -> None:
+        """Incorporate Phase 3.1 Agent Behavioral DNA findings into risk score.
+
+        SAFETY CONTRACT:
+        - Behavioral anomaly findings only *add to* the risk score.
+        - They never independently authorize (ALLOW) or block tool execution.
+        - Cold-start agents receive no additional score delta.
+        - Exceptions degrade silently — behavioral check never hard-fails a call.
+        """
+        from app.behavioral_profiler.profiler import agent_profiler
+        from app.behavioral_profiler.models import AnomalySeverity
+
+        # Severity → score delta mapping (conservative)
+        SEVERITY_DELTA = {
+            AnomalySeverity.LOW: 10,
+            AnomalySeverity.MEDIUM: 20,
+            AnomalySeverity.HIGH: 35,
+            AnomalySeverity.CRITICAL: 50,
+        }
+
+        result = agent_profiler.analyze(
+            agent_id=context.agent_id,
+            context=context,
+        )
+
+        if result.is_cold_start:
+            # Informational note; no score delta added
+            factors.append(RiskContributingFactor(
+                factor_id="fact-behavioral-cold-start",
+                category=RiskFactorCategory.BEHAVIORAL_ANOMALY,
+                title="Behavioral Baseline Not Yet Established",
+                score_delta=0,
+                description=(
+                    f"Agent '{context.agent_id}' has insufficient history "
+                    f"({result.profile_sample_count} samples) for behavioral profiling."
+                ),
+                severity="low",
+                evidence=None,
+            ))
+            return
+
+        if not result.is_anomaly:
+            return  # Normal behavior — no additional risk contribution
+
+        delta = SEVERITY_DELTA.get(result.severity, 15)
+        # Cap weight via configurable setting
+        max_weight = getattr(settings, "behavioral_risk_score_weight", 25)
+        delta = min(delta, max_weight)
+
+        top_finding = result.findings[0].explanation if result.findings else ""
+
+        factors.append(RiskContributingFactor(
+            factor_id="fact-behavioral-anomaly",
+            category=RiskFactorCategory.BEHAVIORAL_ANOMALY,
+            title=f"Behavioral Anomaly Detected ({result.severity.value})",
+            score_delta=delta,
+            description=(
+                f"Agent '{context.agent_id}' exhibited {result.severity.value}-severity "
+                f"behavioral deviation from baseline (normalized score: {result.normalized_score}/100). "
+                f"{top_finding}"
+            ).strip(),
+            severity=result.severity.value.lower(),
+            evidence=f"Anomaly score: {result.anomaly_score:.4f}, normalized: {result.normalized_score}/100",
+        ))
 
     def _determine_risk_level(self, score: int) -> RiskLevel:
         """Map numerical score to categorical RiskLevel."""

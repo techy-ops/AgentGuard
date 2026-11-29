@@ -28,6 +28,7 @@ class RiskFactorCategory(str, Enum):
     POLICY_RESTRICTION = "policy_restriction"
     RESPONSE_INSPECTION = "response_inspection"
     EXECUTION_CONTEXT = "execution_context"
+    BEHAVIORAL_ANOMALY = "behavioral_anomaly"  # [PHASE 3.1] Agent Behavioral DNA
 
 
 class RiskContributingFactor(BaseModel):
