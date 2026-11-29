@@ -3,6 +3,8 @@
 import json
 import pytest
 from app.data.mock_db import mock_db
+from app.policy.repository import get_repository
+from app.interceptor.interceptor import interceptor
 from app.agent.adapter import invoke_tool
 from app.mcp_server.server import mcp_server
 
@@ -11,6 +13,12 @@ from app.mcp_server.server import mcp_server
 def reset_db():
     """Ensure every test runs against clean mock fixtures."""
     mock_db.reset()
+    get_repository().reset_db()
+    interceptor.clear_policies()
+    yield
+    mock_db.reset()
+    get_repository().reset_db()
+    interceptor.clear_policies()
 
 
 def test_mcp_server_has_registered_tools():

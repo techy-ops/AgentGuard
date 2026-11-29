@@ -3,6 +3,8 @@
 import json
 import pytest
 from app.data.mock_db import mock_db
+from app.policy.repository import get_repository
+from app.interceptor.interceptor import interceptor
 from app.agent.adapter import (
     get_langchain_tools,
     invoke_tool,
@@ -14,8 +16,13 @@ from app.agent.graph import run_agent
 @pytest.fixture(autouse=True)
 def reset_db_and_interceptor():
     mock_db.reset()
+    get_repository().reset_db()
+    interceptor.clear_policies()
     set_security_interceptor(None)
     yield
+    mock_db.reset()
+    get_repository().reset_db()
+    interceptor.clear_policies()
     set_security_interceptor(None)
 
 

@@ -139,8 +139,16 @@ class PolicyRepository:
                 agent_id="*",
                 tool_name="send_email",
                 decision=PolicyDecisionType.REQUIRE_APPROVAL,
-                reason="Sending emails is an external side-effect and requires human supervisor approval.",
+                reason="Action 'send_email' is sensitive and requires human supervisor approval.",
                 description="Sensitive action policy: send_email"
+            ),
+            PolicyRule(
+                id="pol-admin-send",
+                agent_id="admin-agent",
+                tool_name="send_email",
+                decision=PolicyDecisionType.ALLOW,
+                reason="Administrative agent has pre-approved authorization for notifications.",
+                description="Allow send_email for admin-agent"
             ),
             # Specific restricted-agent policy example (pre-configured)
             PolicyRule(
