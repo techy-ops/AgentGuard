@@ -121,6 +121,11 @@ AgentGuard/
 │   │   ├── models.py             # ResponseSecurityAction, ThreatCategory, InspectionSeverity, ResponseThreatFinding
 │   │   ├── rules.py              # Response rules (hidden instructions, role manipulation, bypasses, malicious URLs)
 │   │   └── inspector.py          # ToolResponseInspector (scanning, sanitization, defanging, enforcement actions)
+│   ├── risk_engine/              # [PHASE 2.4] Contextual Risk Scoring Engine
+│   │   ├── __init__.py
+│   │   ├── models.py             # RiskLevel, RiskFactorCategory, RiskContributingFactor, RiskAssessment, RiskEngineConfig
+│   │   ├── rules.py              # Heuristics: Tool sensitivity weights, agent identity, argument paths & domains
+│   │   └── engine.py             # ContextualRiskEngine (composite scoring 0-100, factor synthesis, policy decision mapping)
 │   ├── interceptor/              # Security Interception Layer
 │   │   ├── __init__.py
 │   │   ├── models.py             # ToolCallContext, InterceptionDecision, AuditLogRecord
@@ -153,9 +158,11 @@ AgentGuard/
 │   ├── verify_phase1_4.py        # Phase 1.4 end-to-end pipeline verification script
 │   ├── verify_phase2_1.py        # [PHASE 2.1] Prompt injection detection verification script
 │   ├── verify_phase2_2.py        # [PHASE 2.2] Sensitive data exposure detection verification script
-│   └── verify_phase2_3.py        # [PHASE 2.3] Tool response security inspection verification script
+│   ├── verify_phase2_3.py        # [PHASE 2.3] Tool response security inspection verification script
+│   └── verify_phase2_4.py        # [PHASE 2.4] Contextual risk scoring verification script
 ├── tests/
 │   ├── __init__.py
+│   ├── test_risk_engine.py       # [PHASE 2.4] Contextual risk scoring, factor breakdown, & API tests
 │   ├── test_response_inspection.py # [PHASE 2.3] Tool response security inspection tests (indirect injection, URLs, sanitization)
 │   ├── test_sensitive_detection.py # [PHASE 2.2] Comprehensive sensitive data detection, masking & persistence tests
 │   ├── test_prompt_injection.py  # [PHASE 2.1] Comprehensive prompt injection detector tests
@@ -364,15 +371,47 @@ Response:
 
 ---
 
+## Phase 2.4 Contextual Risk Scoring Features
+
+### 1. Holistic Contextual Evaluation
+The Contextual Risk Scoring Engine consolidates security signals across the full lifecycle of an agent tool invocation:
+- **Inherent Tool Sensitivity**: Baseline weight assigned to each MCP tool (`send_email`: 25, `read_file`: 15, `search_emails`: 5).
+- **Agent Identity & Trust Context**: Elevates risk when called by untrusted, guest, or unverified agents (+25).
+- **Tool Arguments**: Detects directory traversal patterns (`../`), sensitive OS paths (`/etc/passwd`, `system32`), secret configuration files (`.env`), credential harvesting queries, and untrusted/attacker email domains (`@attacker.com`, `@evil.com`).
+- **Prompt Injection Findings**: Integrates Phase 2.1 upstream prompt threats and argument-level adversarial injections (+30 to +50).
+- **Sensitive Data Exposure Findings**: Integrates Phase 2.2 detections of leaked API keys, tokens, passwords, and PII (+15 to +45).
+- **Policy Enforcement Status**: Incorporates active policy restrictions and argument validation rules (+15 to +50).
+- **Tool Response Findings**: Incorporates Phase 2.3 response inspection findings (malicious URLs, hidden instructions, indirect injections).
+
+### 2. Numerical Score & Categorical Risk Mapping
+- **Score Range**: 0 – 100 clamped integer.
+- **Risk Levels**:
+  - `LOW` (0 – 29): Standard operational parameters. Recommended decision: `ALLOW`.
+  - `MEDIUM` (30 – 59): Suspicious or borderline factors. Recommended decision: `ALLOW` (with telemetry).
+  - `HIGH` (60 – 84): Elevated sensitivity or external communication. Recommended decision: `REQUIRE_APPROVAL`.
+  - `CRITICAL` (85 – 100): Severe danger or direct attack indicators. Recommended decision: `BLOCK`.
+
+### 3. Transparent Factor Breakdown & Audit Storage
+Every assessment generates an itemized list of `contributing_factors` with `title`, `score_delta`, `category`, and non-leaking `evidence`. All assessments are persisted to SQLite table `contextual_risk_assessments` and attached to `audit_logs` records (`risk_score`, `risk_level`, `risk_explanation`).
+
+### 4. Phase 2.4 REST API Endpoints
+- `POST /agent/security/evaluate-risk`: Calculate risk score and factor breakdown for any tool request on demand.
+- `GET /agent/security/risk-assessments`: Retrieve historical risk assessments with filters (`min_score`, `risk_level`, `tool_name`, `agent_id`, `session_id`).
+- `GET /agent/security/risk-assessments/{id}`: Fetch single assessment details by ID or call ID.
+- `GET /agent/security/risk-config`: Return active thresholds and tool sensitivity weights.
+
+---
+
 ## Testing & Verification
 
-### Pytest Test Suite (98 Tests)
-Run all 98 unit, integration, security, E2E, prompt injection, sensitive data, and response inspection tests:
+### Pytest Test Suite (116 Tests)
+Run all 116 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, and risk scoring tests:
 ```bash
 pytest -v
 ```
 
 Test breakdown:
+- `tests/test_risk_engine.py` (18 tests): Contextual risk scoring (normal low risk, suspicious medium risk, external email high risk, path traversal critical risk), sensitive credentials and prompt injection factors, upstream threat propagation, untrusted agent penalties, tool response findings elevation, PolicyEngine blocking and approval gating, audit log recording, SQLite persistence, REST endpoints, and fail-safe resilience.
 - `tests/test_response_inspection.py` (15 tests): Indirect prompt injection, hidden HTML comments, zero-width steganography, role manipulation, safety disable commands, security bypasses, malicious URLs (phishing, raw IP, executables), sanitization, enforcement actions (ALLOW, FLAG, BLOCK, SANITIZE), interceptor integration, SQLite persistence, and REST endpoints.
 - `tests/test_sensitive_detection.py` (14 tests): API keys (OpenAI, AWS, GitHub), tokens (JWT, Bearer), passwords, SSN, Luhn credit card validation and false positive rejection, IBAN and corporate confidential markers, safe masking and hashing, scan arguments and responses, interceptor blocking and response redaction, SQLite persistence, and REST endpoints.
 - `tests/test_prompt_injection.py` (21 tests): Rule-based detector, ML semantic classifier, ensemble engine, borderline inputs, configurable thresholds, scan endpoint, inline gateway block, and audit logs.
@@ -397,4 +436,7 @@ python scripts/verify_phase2_2.py
 
 # Terminal 4: Run Phase 2.3 Tool Response Security verification
 python scripts/verify_phase2_3.py
+
+# Terminal 5: Run Phase 2.4 Contextual Risk Scoring verification
+python scripts/verify_phase2_4.py
 ```
