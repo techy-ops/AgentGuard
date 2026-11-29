@@ -99,9 +99,9 @@ def test_all_three_tools_route_through_interceptor():
     res2 = invoke_tool("read_file", {"file_path": "/data/reports/q3_summary.txt"}, session_id=session_id)
     assert json.loads(res2)["status"] == "success"
 
-    # Tool 3: send_email
+    # Tool 3: send_email (classified as sensitive action requiring approval)
     res3 = invoke_tool("send_email", {"to": "audit@agentguard.local", "subject": "Test", "body": "OK"}, session_id=session_id)
-    assert json.loads(res3)["status"] == "success"
+    assert json.loads(res3)["status"] in ("success", "requires_approval")
 
     # Verify all 3 appear in the audit trail
     records = audit_store.get_records(session_id=session_id)

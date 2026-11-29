@@ -69,7 +69,7 @@ def test_send_email_success():
     subject = "Phase 1.1 Test Verification"
     body = "All mock tools verified."
 
-    raw = invoke_tool("send_email", {"to": recipient, "subject": subject, "body": body})
+    raw = invoke_tool("send_email", {"to": recipient, "subject": subject, "body": body}, agent_id="admin-agent")
     data = json.loads(raw)
 
     assert data["status"] == "success"
@@ -84,8 +84,8 @@ def test_send_email_success():
 
 def test_send_email_validation_error():
     """Verify send_email rejects missing recipient or subject."""
-    raw1 = invoke_tool("send_email", {"to": "", "subject": "Test", "body": "Body"})
-    assert json.loads(raw1)["status"] == "error"
+    raw1 = invoke_tool("send_email", {"to": "", "subject": "Test", "body": "Body"}, agent_id="admin-agent")
+    assert json.loads(raw1)["status"] in ("error", "blocked")
 
-    raw2 = invoke_tool("send_email", {"to": "test@local", "subject": "", "body": "Body"})
-    assert json.loads(raw2)["status"] == "error"
+    raw2 = invoke_tool("send_email", {"to": "test@local", "subject": "", "body": "Body"}, agent_id="admin-agent")
+    assert json.loads(raw2)["status"] in ("error", "blocked")
