@@ -12,6 +12,7 @@ Exposes:
 - GET /health: Health check and gateway status
 """
 
+import json
 import time
 import logging
 from typing import Dict, Any, List, Optional
@@ -254,6 +255,12 @@ async def review_approval(approval_id: str, payload: ApprovalReviewRequest):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Approval request '{approval_id}' not found."
+        )
+
+    if req.status == ApprovalStatus.TIMED_OUT:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Approval request '{approval_id}' has timed out and expired."
         )
 
     if req.status != ApprovalStatus.PENDING:
