@@ -138,7 +138,14 @@ class ContextualRiskEngine:
             except Exception as exc:
                 logger.warning("Error in behavioral anomaly evaluation: %s", exc)
 
-        # 9. Calculate Numerical Score (0 - 100)
+        # 9. Intent-to-Action Verification (Phase 3.3)
+        if getattr(settings, "intent_verification_enabled", True):
+            try:
+                self._evaluate_intent_verification(context, contributing_factors)
+            except Exception as exc:
+                logger.warning("Error in intent verification evaluation: %s", exc)
+
+        # 10. Calculate Numerical Score (0 - 100)
         raw_score = sum(factor.score_delta for factor in contributing_factors)
         final_score = max(0, min(100, raw_score))
 
@@ -464,6 +471,40 @@ class ContextualRiskEngine:
             severity=result.severity.value.lower(),
             evidence=f"Anomaly score: {result.anomaly_score:.4f}, normalized: {result.normalized_score}/100",
         ))
+
+    def _evaluate_intent_verification(
+        self,
+        context: ToolCallContext,
+        factors: List[RiskContributingFactor],
+    ) -> None:
+        """Incorporate Phase 3.3 Intent-to-Action verification findings into risk score."""
+        from app.intent_verifier.engine import intent_engine
+        from app.intent_verifier.models import ScopeDecision
+
+        ivr = intent_engine.verify_tool_call(context)
+        if ivr.decision == ScopeDecision.BLOCK:
+            v_type = ivr.violation_type.value if ivr.violation_type else "unauthorized_action"
+            delta = getattr(settings, "intent_deviation_risk_weight", 35)
+            factors.append(RiskContributingFactor(
+                factor_id=f"fact-intent-{v_type}",
+                category=RiskFactorCategory.INTENT_DEVIATION,
+                title=f"Intent Violation: {v_type.replace('_', ' ').title()}",
+                score_delta=delta,
+                description=ivr.reason,
+                severity="critical" if delta >= 35 else "high",
+                evidence=f"Violation: {v_type}, Tool: {context.tool_name}",
+            ))
+        elif ivr.decision == ScopeDecision.REQUIRE_APPROVAL:
+            v_type = ivr.violation_type.value if ivr.violation_type else "ambiguous_scope"
+            factors.append(RiskContributingFactor(
+                factor_id=f"fact-intent-{v_type}",
+                category=RiskFactorCategory.INTENT_DEVIATION,
+                title=f"Intent Review Required: {v_type.replace('_', ' ').title()}",
+                score_delta=20,
+                description=ivr.reason,
+                severity="medium",
+                evidence=f"Scope review mandated for '{context.tool_name}'",
+            ))
 
     def _determine_risk_level(self, score: int) -> RiskLevel:
         """Map numerical score to categorical RiskLevel."""
