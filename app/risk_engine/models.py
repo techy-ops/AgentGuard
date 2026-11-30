@@ -29,6 +29,7 @@ class RiskFactorCategory(str, Enum):
     RESPONSE_INSPECTION = "response_inspection"
     EXECUTION_CONTEXT = "execution_context"
     BEHAVIORAL_ANOMALY = "behavioral_anomaly"  # [PHASE 3.1] Agent Behavioral DNA
+    INTENT_DEVIATION = "intent_deviation"      # [PHASE 3.3] Intent-to-Action Verification
 
 
 class RiskContributingFactor(BaseModel):
