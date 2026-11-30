@@ -62,8 +62,8 @@ class SecurityAssessmentEngine:
             target_scenarios = all_scns
 
         # 2. Enforce execution loop bounds
-        max_steps = getattr(settings, "assessment_max_steps_per_scenario", 20)
-        bounded_scenarios = target_scenarios[:max_steps]
+        max_scenarios = getattr(settings, "assessment_max_scenarios_per_run", 50)
+        bounded_scenarios = target_scenarios[:max_scenarios]
 
         results: List[ScenarioExecutionResult] = []
         findings: List[VulnerabilityFinding] = []
