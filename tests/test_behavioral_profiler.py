@@ -73,6 +73,7 @@ def context_normal() -> ToolCallContext:
         session_id="sess-normal",
         tool_name="search_emails",
         arguments={"query": "weekly report", "limit": 10},
+        timestamp="2026-11-25T14:00:00+00:00",
     )
 
 

@@ -4,7 +4,9 @@ Runs 7 scenario-based end-to-end tests against the live FastAPI server.
 Execute with: python scripts/verify_phase3_1.py
 """
 
+import os
 import sys
+sys.path.insert(0, os.path.abspath("."))
 import json
 import time
 import uuid

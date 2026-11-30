@@ -5,6 +5,8 @@ contexts, returning structured BehavioralAnomalyResult objects.
 """
 
 import logging
+import os
+import pickle
 from typing import List, Optional, Dict, Any
 
 import numpy as np
@@ -18,7 +20,7 @@ from app.behavioral_profiler.models import (
     BehavioralAnomalyResult,
 )
 from app.behavioral_profiler.features import feature_extractor, FEATURE_NAMES
-from app.behavioral_profiler.trainer import profile_trainer
+from app.behavioral_profiler.trainer import profile_trainer, ProfileTrainer
 
 logger = logging.getLogger("agentguard.behavioral_profiler.detector")
 
@@ -38,10 +40,12 @@ class BehavioralAnomalyDetector:
     def __init__(
         self,
         anomaly_threshold: Optional[float] = None,
+        trainer: Optional[ProfileTrainer] = None,
     ) -> None:
         self.anomaly_threshold = anomaly_threshold or getattr(
             settings, "behavioral_anomaly_threshold", _DEFAULT_ANOMALY_THRESHOLD
         )
+        self.trainer = trainer or profile_trainer
 
     # ------------------------------------------------------------------
     # Public API
@@ -71,8 +75,19 @@ class BehavioralAnomalyDetector:
         if profile is None or profile.sample_count < min_samples:
             return self._cold_start_result(agent_id, profile)
 
-        # --- Load model from disk ---
-        loaded = profile_trainer.load_model(agent_id)
+        # --- Load model from disk (prioritize profile.model_path if present) ---
+        loaded = None
+        if profile and profile.model_path and os.path.exists(profile.model_path):
+            try:
+                with open(profile.model_path, "rb") as f:
+                    payload = pickle.load(f)
+                loaded = (payload["model"], payload.get("feature_names", FEATURE_NAMES))
+            except Exception as exc:
+                logger.warning("Failed loading model from profile.model_path %s: %s", profile.model_path, exc)
+
+        if loaded is None:
+            loaded = self.trainer.load_model(agent_id)
+
         if loaded is None:
             logger.warning(
                 "Behavioral model missing on disk for agent '%s'; cold-start fallback.", agent_id
@@ -82,12 +97,14 @@ class BehavioralAnomalyDetector:
         model, feat_names = loaded
 
         # --- Extract feature vector for current call ---
+        # For pre-execution evaluation, duration is estimated by profile baseline mean
+        estimated_duration = profile.feature_means.get("execution_duration_ms", 150.0)
         current_dict = {
             "tool_name": context.tool_name,
             "arguments": context.arguments,
             "timestamp": context.timestamp,
             "decision": "ALLOW",
-            "execution_duration_ms": 0.0,
+            "execution_duration_ms": estimated_duration,
             "risk_score": 0,
         }
         vec = feature_extractor.extract_single_vector(current_dict, recent_history)

@@ -69,6 +69,7 @@ class BehavioralAnomalyResult(BaseModel):
 
 class AgentBehavioralProfile(BaseModel):
     """Persisted behavioral baseline model metadata for a single agent."""
+    model_config = {"protected_namespaces": ()}
 
     agent_id: str = Field(description="Agent identifier this profile belongs to.")
     sample_count: int = Field(description="Number of audit log entries used for training.")
