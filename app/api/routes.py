@@ -14,6 +14,7 @@ Exposes:
 
 import json
 import time
+import uuid
 import logging
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, HTTPException, Query, status

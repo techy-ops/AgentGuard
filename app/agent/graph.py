@@ -121,11 +121,28 @@ async def run_agent(
     """Execute the LangGraph agent for a user prompt and return structured execution summary."""
     active_session_id = session_id or f"sess-{uuid.uuid4().hex[:8]}"
 
+    sec_ctx = dict(security_context or {})
+    sec_ctx["user_prompt"] = prompt
+
+    from app.config import settings
+    if getattr(settings, "intent_verification_enabled", True):
+        try:
+            from app.intent_verifier.engine import intent_engine
+            if not intent_engine.get_active_scope(active_session_id):
+                intent_engine.register_user_intent(
+                    session_id=active_session_id,
+                    user_prompt=prompt,
+                    agent_id=agent_id,
+                    metadata=sec_ctx,
+                )
+        except Exception as exc:
+            logger.warning("Error registering user intent in run_agent: %s", exc)
+
     initial_state: AgentState = {
         "messages": [HumanMessage(content=prompt)],
         "agent_id": agent_id,
         "session_id": active_session_id,
-        "security_context": security_context or {}
+        "security_context": sec_ctx
     }
 
     final_state = await agent_app.ainvoke(initial_state)
