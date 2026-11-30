@@ -132,12 +132,28 @@ AgentGuard/
 │   │   ├── interceptor.py        # SecurityInterceptor engine, argument blocking, tool response security enforcement
 │   │   ├── audit.py              # In-memory and SQLite audit log store
 │   │   └── policy.py             # BasePolicy abstract contract
+│   ├── behavioral_profiler/      # [PHASE 3.1] Agent Behavioral DNA & Profiling
+│   │   ├── __init__.py
+│   │   ├── models.py             # BehavioralProfile, AnomalyFinding, BehavioralAnomalyResult
+│   │   ├── features.py           # FeatureExtractor from audit records
+│   │   ├── dataset.py            # Synthetic normal and anomalous dataset generators
+│   │   ├── trainer.py            # ProfileTrainer (IsolationForest training & model persistence)
+│   │   ├── detector.py           # BehavioralAnomalyDetector (inference & explainability)
+│   │   └── profiler.py           # AgentBehaviorProfiler coordinator
+│   ├── security_assessment/      # [PHASE 3.2] Automated Defensive Security Assessment Engine
+│   │   ├── __init__.py
+│   │   ├── models.py             # AssessmentScenario, ExecutionResult, VulnerabilityFinding, Metrics, Report
+│   │   ├── fixtures.py           # Predefined synthetic test fixtures across 6 core categories
+│   │   ├── runner.py             # ScenarioRunner executing in isolated harness with loop bounds
+│   │   ├── evaluator.py          # OutcomeEvaluator classifying PASSED/FAILED/INCONCLUSIVE & findings
+│   │   ├── metrics.py            # MetricsCalculator (detection rate, attack success rate, false positives, coverage)
+│   │   └── engine.py             # SecurityAssessmentEngine coordinating runs & reports
 │   ├── policy/                   # Policy & Decision Engine
 │   │   ├── __init__.py
 │   │   ├── models.py             # PolicyRule, ArgumentRule, ApprovalRequest, ApprovalStatus
 │   │   ├── engine.py             # PolicyEngine evaluating ALLOW, BLOCK, REQUIRE_APPROVAL
 │   │   ├── validator.py          # Deterministic argument validation rules (path traversal, domain blacklist, bounds)
-│   │   └── repository.py         # Persistent SQLite repository (policies, approvals, audit logs, prompt, sensitive, response logs)
+│   │   └── repository.py         # Persistent SQLite repository (policies, approvals, audit logs, prompt, sensitive, response logs, assessments)
 │   ├── mcp_server/
 │   │   ├── __init__.py
 │   │   ├── server.py             # FastMCP server instance and tool registrations
@@ -159,19 +175,23 @@ AgentGuard/
 │   ├── verify_phase2_1.py        # [PHASE 2.1] Prompt injection detection verification script
 │   ├── verify_phase2_2.py        # [PHASE 2.2] Sensitive data exposure detection verification script
 │   ├── verify_phase2_3.py        # [PHASE 2.3] Tool response security inspection verification script
-│   └── verify_phase2_4.py        # [PHASE 2.4] Contextual risk scoring verification script
+│   ├── verify_phase2_4.py        # [PHASE 2.4] Contextual risk scoring verification script
+│   ├── verify_phase3_1.py        # [PHASE 3.1] Agent Behavioral DNA verification script
+│   └── verify_phase3_2.py        # [PHASE 3.2] Automated Security Assessment verification script
 ├── tests/
 │   ├── __init__.py
-│   ├── test_risk_engine.py       # [PHASE 2.4] Contextual risk scoring, factor breakdown, & API tests
-│   ├── test_response_inspection.py # [PHASE 2.3] Tool response security inspection tests (indirect injection, URLs, sanitization)
-│   ├── test_sensitive_detection.py # [PHASE 2.2] Comprehensive sensitive data detection, masking & persistence tests
-│   ├── test_prompt_injection.py  # [PHASE 2.1] Comprehensive prompt injection detector tests
-│   ├── test_e2e.py               # End-to-end integration tests (allow, block, approvals, timeout, replay)
-│   ├── test_policy_engine.py     # Policy permissions, argument validation, & approval tests
-│   ├── test_interception.py      # Bypass prevention, metadata capture, & audit tests
-│   ├── test_mcp_tools.py         # Unit tests for mock tools & FastMCP server
-│   ├── test_agent.py             # Integration tests for LangGraph agent
-│   └── test_api.py               # REST API tests including policies, approvals, and execution
+│   ├── test_security_assessment.py # [PHASE 3.2] Automated Defensive Security Assessment Engine tests (32 tests)
+│   ├── test_behavioral_profiler.py # [PHASE 3.1] Agent Behavioral DNA & profiling tests (46 tests)
+│   ├── test_risk_engine.py       # [PHASE 2.4] Contextual risk scoring, factor breakdown, & API tests (18 tests)
+│   ├── test_response_inspection.py # [PHASE 2.3] Tool response security inspection tests (15 tests)
+│   ├── test_sensitive_detection.py # [PHASE 2.2] Comprehensive sensitive data detection, masking & persistence tests (14 tests)
+│   ├── test_prompt_injection.py  # [PHASE 2.1] Comprehensive prompt injection detector tests (21 tests)
+│   ├── test_e2e.py               # End-to-end integration tests (7 tests)
+│   ├── test_policy_engine.py     # Policy permissions, argument validation, & approval tests (11 tests)
+│   ├── test_interception.py      # Bypass prevention, metadata capture, & audit tests (7 tests)
+│   ├── test_mcp_tools.py         # Unit tests for mock tools & FastMCP server (7 tests)
+│   ├── test_agent.py             # Integration tests for LangGraph agent (7 tests)
+│   └── test_api.py               # REST API tests including policies, approvals, and execution (9 tests)
 ├── .env.example                  # Environment configuration template
 ├── .gitignore                    # Python gitignore (including *.db)
 ├── requirements.txt              # Project dependencies
