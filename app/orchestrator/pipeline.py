@@ -333,11 +333,17 @@ class SecurityOrchestrationPipeline:
 
         # Audit log summary (tool call stats)
         try:
-            logs = repo.list_audit_logs(limit=500)
-            agent_logs = [l for l in logs if l.get("agent_id") == agent_id]
+            logs = repo.get_audit_logs(limit=500)
+            agent_logs = [l for l in logs if getattr(l, "agent_id", None) == agent_id]
             profile.total_tool_calls = len(agent_logs)
-            profile.blocked_calls = sum(1 for l in agent_logs if l.get("decision") == "BLOCK")
-            profile.approved_calls = sum(1 for l in agent_logs if l.get("decision") == "ALLOW")
+            profile.blocked_calls = sum(
+                1 for l in agent_logs
+                if (getattr(l.decision, "value", str(l.decision)) == "BLOCK")
+            )
+            profile.approved_calls = sum(
+                1 for l in agent_logs
+                if (getattr(l.decision, "value", str(l.decision)) == "ALLOW")
+            )
         except Exception as exc:
             logger.debug("Failed to load audit stats for %s: %s", agent_id, exc)
 
@@ -346,7 +352,8 @@ class SecurityOrchestrationPipeline:
             approvals = repo.list_approvals()
             profile.approval_pending = sum(
                 1 for a in approvals
-                if a.get("agent_id") == agent_id and a.get("status") == "PENDING"
+                if getattr(a, "agent_id", None) == agent_id
+                and getattr(a.status, "value", str(a.status)) == "PENDING"
             )
         except Exception as exc:
             logger.debug("Failed to load pending approvals for %s: %s", agent_id, exc)
