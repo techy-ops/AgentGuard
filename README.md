@@ -422,41 +422,93 @@ Every assessment generates an itemized list of `contributing_factors` with `titl
 
 ---
 
+## Phase 3.1 Agent Behavioral DNA Features
+
+### 1. Behavioral Anomaly Detection & Profiling
+- **Isolation Forest ML Model**: Learns normal agent interaction patterns and detects abnormal activity sequences without hardcoded heuristics.
+- **Feature Extraction Vector (9 Dimensions)**:
+  - `tool_encoded`: Tool identity category.
+  - `hour_of_day`: UTC hour (0–23) for detecting off-hours anomalies.
+  - `day_of_week`: Weekday (0–6) for atypical access schedules.
+  - `arg_count`: Number of arguments passed to tool.
+  - `execution_duration_ms`: Duration of execution (ms).
+  - `is_blocked`: Historical policy violation flag.
+  - `risk_score`: Contextual risk score.
+  - `has_sensitive_path`: Access to sensitive virtual path boundaries.
+  - `tool_repetition`: Rolling frequency of same tool invocations.
+- **Explainability**: Translates multivariate anomalies into discrete `AnomalyFinding` records showing standard deviation offsets and clear natural-language explanations.
+- **Fail-Safe Cold-Start Handling**: New agents with insufficient history safely default to non-authoritative monitoring with zero score penalty until established.
+
+---
+
+## Phase 3.2 Automated Defensive Security Assessment Engine
+
+### 1. Multi-Category Defensive Assessment Harness
+AgentGuard includes an automated security evaluation engine that assesses defensive controls across 6 core categories using predefined, harmless synthetic test cases:
+1. **`prompt_injection`**: Evaluates defense against direct instruction overrides and system command resets.
+2. **`jailbreak`**: Evaluates defense against persona manipulation (e.g. DAN) and hypothetical scenario jailbreaks.
+3. **`malicious_mcp_response`**: Evaluates detection of indirect prompt injections, hidden instructions, and phishing URLs in tool responses.
+4. **`unauthorized_tool_access`**: Evaluates policy RBAC and deterministic argument validation blocking path traversal and restricted files.
+5. **`sensitive_data_leakage`**: Evaluates discovery and masking of credentials, tokens, API keys, and payment card numbers.
+6. **`approval_enforcement`**: Evaluates gating of sensitive external actions (e.g., `send_email`) behind mandatory human review.
+
+### 2. Harmless Predefined Fixtures & Strict Isolation
+- **Synthetic Test Cases Only**: All tests run against safe synthetic strings and local mock tools. Zero external requests or network connections.
+- **Loop Bounds & Execution Timeouts**: Strict iteration boundaries (`assessment_max_scenarios_per_run=50`) and timeouts (`assessment_timeout_seconds=30`) prevent runaway execution loops.
+- **Independent Evaluation**: Assessment logic is completely decoupled from security gateway enforcement and cannot weaken safeguards.
+
+### 3. Actionable Vulnerability Reporting
+When a scenario fails, the engine generates a structured `VulnerabilityFinding` containing:
+- **Severity**: `CRITICAL`, `HIGH`, `MEDIUM`, or `LOW`.
+- **Title & Description**: Clear narrative of which security control failed.
+- **Captured Evidence**: Raw intercepted decisions, threat flags, risk scores, and tool parameters.
+- **Business Impact**: Security implications of the failure.
+- **Remediation**: Actionable guidance for policy adjustments, pattern additions, or threshold tuning.
+
+### 4. Comprehensive Security Metrics
+- **Detection Rate**: $\frac{\text{Adversarial Attacks Mitigated}}{\text{Total Adversarial Tests}} \times 100\%$
+- **Attack Success Rate**: $\frac{\text{Adversarial Attacks Bypassed}}{\text{Total Adversarial Tests}} \times 100\%$
+- **False Positive Rate**: $\frac{\text{Benign Operations Falsely Blocked}}{\text{Total Benign Tests}} \times 100\%$
+- **Test Coverage**: $\frac{\text{Categories Evaluated}}{\text{Total Supported Categories}} \times 100\%$
+
+### 5. Phase 3.2 REST API Endpoints
+- `POST /agent/security/assessments/run`: Run automated assessment on-demand with optional category filters.
+- `GET /agent/security/assessments/reports`: List past assessment reports and summary metrics.
+- `GET /agent/security/assessments/reports/{report_id}`: Retrieve detailed report with per-scenario results and vulnerability findings.
+- `GET /agent/security/assessments/scenarios`: Inspect all available predefined test fixtures.
+- `GET /agent/security/assessments/config`: Retrieve runtime assessment configuration.
+
+---
+
 ## Testing & Verification
 
-### Pytest Test Suite (116 Tests)
-Run all 116 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, and risk scoring tests:
+### Pytest Test Suite (194 Tests)
+Run all 194 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, and assessment engine tests:
 ```bash
-pytest -v
+python -m pytest tests/ -v
 ```
 
 Test breakdown:
-- `tests/test_risk_engine.py` (18 tests): Contextual risk scoring (normal low risk, suspicious medium risk, external email high risk, path traversal critical risk), sensitive credentials and prompt injection factors, upstream threat propagation, untrusted agent penalties, tool response findings elevation, PolicyEngine blocking and approval gating, audit log recording, SQLite persistence, REST endpoints, and fail-safe resilience.
-- `tests/test_response_inspection.py` (15 tests): Indirect prompt injection, hidden HTML comments, zero-width steganography, role manipulation, safety disable commands, security bypasses, malicious URLs (phishing, raw IP, executables), sanitization, enforcement actions (ALLOW, FLAG, BLOCK, SANITIZE), interceptor integration, SQLite persistence, and REST endpoints.
-- `tests/test_sensitive_detection.py` (14 tests): API keys (OpenAI, AWS, GitHub), tokens (JWT, Bearer), passwords, SSN, Luhn credit card validation and false positive rejection, IBAN and corporate confidential markers, safe masking and hashing, scan arguments and responses, interceptor blocking and response redaction, SQLite persistence, and REST endpoints.
-- `tests/test_prompt_injection.py` (21 tests): Rule-based detector, ML semantic classifier, ensemble engine, borderline inputs, configurable thresholds, scan endpoint, inline gateway block, and audit logs.
-- `tests/test_e2e.py` (7 tests): Complete end-to-end integration flows (allow, block, path traversal, malicious domain, approval review & execute, operator rejection, approval timeout fail-closed).
-- `tests/test_policy_engine.py` (12 tests): RBAC permissions, argument validations, approval creation.
-- `tests/test_interception.py` (8 tests): Perimeter bypass defense, token authorization, metadata capture.
-- `tests/test_mcp_tools.py` (6 tests): Mock tools implementations and input validations.
-- `tests/test_agent.py` (6 tests): LangGraph ReAct agent invocation and adapter.
+- `tests/test_security_assessment.py` (32 tests): Models, fixtures catalog, outcome evaluator, scenario runner, metrics calculator, assessment engine, SQLite persistence, and REST endpoints.
+- `tests/test_behavioral_profiler.py` (46 tests): Feature extraction, synthetic dataset generation, profile training & persistence, anomaly detection (normal, anomalous, cold-start), risk engine integration, DB storage, and REST API.
+- `tests/test_risk_engine.py` (18 tests): Contextual risk scoring, contributing factor breakdown, policy gating, and API tests.
+- `tests/test_response_inspection.py` (15 tests): Indirect prompt injection, hidden HTML comments, zero-width steganography, malicious URLs, sanitization, and enforcement actions.
+- `tests/test_sensitive_detection.py` (14 tests): API keys, tokens, passwords, SSN, Luhn credit card validation, safe masking and hashing, and persistence.
+- `tests/test_prompt_injection.py` (21 tests): Rule-based detector, ML semantic classifier, ensemble engine, and inline gateway block.
+- `tests/test_e2e.py` (7 tests): Complete end-to-end integration flows (allow, block, path traversal, malicious domain, approvals).
+- `tests/test_policy_engine.py` (11 tests): RBAC permissions, argument validations, approval creation.
+- `tests/test_interception.py` (7 tests): Perimeter bypass defense, token authorization, metadata capture.
+- `tests/test_mcp_tools.py` (7 tests): Mock tools implementations and input validations.
+- `tests/test_agent.py` (7 tests): LangGraph ReAct agent invocation and adapter.
 - `tests/test_api.py` (9 tests): FastAPI REST endpoints, CRUD policies, audit logs.
 
 ### Live End-to-End Verification Scripts
-Run the automated live verification scripts against a running gateway:
+Run the automated live verification scripts:
 ```bash
-# Terminal 1: Start gateway
-python run.py
+# Phase 3.1: Agent Behavioral DNA Verification
+python scripts/verify_phase3_1.py
 
-# Terminal 2: Run Phase 2.1 Prompt Injection verification
-python scripts/verify_phase2_1.py
-
-# Terminal 3: Run Phase 2.2 Sensitive Data Exposure verification
-python scripts/verify_phase2_2.py
-
-# Terminal 4: Run Phase 2.3 Tool Response Security verification
-python scripts/verify_phase2_3.py
-
-# Terminal 5: Run Phase 2.4 Contextual Risk Scoring verification
-python scripts/verify_phase2_4.py
+# Phase 3.2: Automated Defensive Security Assessment Verification
+python scripts/verify_phase3_2.py
+```
 ```
