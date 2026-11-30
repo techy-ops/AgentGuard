@@ -123,12 +123,7 @@ class SecurityOrchestrationPipeline:
             try:
                 from app.intent_verifier.engine import intent_engine
                 from app.intent_verifier.models import ScopeDecision
-                intent_result = intent_engine.verify_tool_call(
-                    tool_name=context.tool_name,
-                    arguments=context.arguments,
-                    agent_id=context.agent_id,
-                    session_id=context.session_id,
-                )
+                intent_result = intent_engine.verify_tool_call(context)
                 findings["intent"] = intent_result
                 steps_completed.append("intent_verification")
 
