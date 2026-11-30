@@ -573,6 +573,15 @@ class SecurityInterceptor:
             # Mark approval as EXECUTED in SQLite
             repo.mark_approval_executed(approval_id, output_summary)
 
+            # Invalidate one-time auth token on execution (replay defense)
+            try:
+                enr = repo.get_enriched_approval(approval_id)
+                if enr:
+                    enr["one_time_auth_token"] = None
+                    repo.save_enriched_approval(enr)
+            except Exception:
+                pass
+
             safe_args = (
                 sensitive_detector.mask_arguments(approval.arguments)
                 if getattr(settings, "sensitive_data_detection_enabled", True)

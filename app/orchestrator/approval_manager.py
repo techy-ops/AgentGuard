@@ -185,17 +185,15 @@ class EnrichedApprovalManager:
 
                 if fresh_risk.decision == "BLOCK":
                     result["passed"] = False
+                    result["decision"] = "BLOCK"
                     result["reason"] = (
                         f"Revalidation FAILED: Risk score escalated to "
                         f"{fresh_risk.risk_score}/100 ({fresh_risk.risk_level.value}). "
                         f"{fresh_risk.explanation}"
                     )
-                elif fresh_risk.decision == "REQUIRE_APPROVAL":
-                    result["passed"] = False
-                    result["reason"] = (
-                        f"Revalidation FAILED: Risk score {fresh_risk.risk_score}/100 "
-                        f"still requires approval. {fresh_risk.explanation}"
-                    )
+                else:
+                    result["passed"] = True
+                    result["reason"] = "Revalidation passed — risk within approved bounds."
         except Exception as exc:
             logger.warning("Revalidation risk assessment failed (fail-closed): %s", exc)
             if getattr(settings, "orchestration_fail_closed", True):
