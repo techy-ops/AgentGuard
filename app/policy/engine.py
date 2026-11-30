@@ -33,11 +33,16 @@ class PolicyEngine(BasePolicy):
         Decision Pipeline:
         1. Agent Tool Authorization: Is this agent allowed to call this tool?
            - If decision is BLOCK -> return BLOCK immediately.
-        2. Argument Validation: Do inputs conform to deterministic safety rules?
+        2. Intent-to-Action Verification (Phase 3.3): Does this call match the user's intent?
+           - If BLOCK -> return BLOCK.
+           - If REQUIRE_APPROVAL -> return REQUIRE_APPROVAL.
+        3. Argument Validation: Do inputs conform to deterministic safety rules?
            - If invalid -> return BLOCK with explicit violation reason.
-        3. Sensitive Action Gating: Does this tool require human operator approval?
+        4. Sensitive Action Gating: Does this tool require human operator approval?
            - If decision is REQUIRE_APPROVAL -> return REQUIRE_APPROVAL.
-        4. Authorization: If all checks pass -> return ALLOW.
+        5. Contextual Risk Assessment (Phase 2.4): Is overall risk acceptable?
+           - BLOCK or REQUIRE_APPROVAL based on score thresholds.
+        6. Default ALLOW if all checks pass.
 
         Args:
             context: Captured tool call details (agent_id, session_id, tool_name, arguments).
@@ -70,7 +75,48 @@ class PolicyEngine(BasePolicy):
                 reason=matching_policy.reason,
             )
 
-        # 2. Validate Tool Arguments
+        # 2. Intent-to-Action Verification (Phase 3.3)
+        try:
+            from app.config import settings as _cfg
+            if getattr(_cfg, "intent_verification_enabled", True):
+                from app.intent_verifier.engine import intent_engine
+                from app.intent_verifier.models import ScopeDecision
+
+                user_prompt = None
+                if context.security_context:
+                    user_prompt = context.security_context.get("user_prompt")
+
+                active_scope = intent_engine.get_active_scope(context.session_id)
+
+                if active_scope or user_prompt:
+                    iv_result = intent_engine.verify_tool_call(
+                        tool_name=context.tool_name,
+                        arguments=context.arguments,
+                        agent_id=context.agent_id,
+                        session_id=context.session_id,
+                    )
+                    if iv_result.decision == ScopeDecision.BLOCK:
+                        logger.warning(
+                            "POLICY DECISION [BLOCK: INTENT_VERIFICATION] | agent='%s' | tool='%s' | reason='%s'",
+                            context.agent_id, context.tool_name, iv_result.reason,
+                        )
+                        return InterceptionDecision(
+                            status=InterceptionStatus.BLOCK,
+                            reason=f"Intent verification blocked: {iv_result.reason}",
+                        )
+                    if iv_result.decision == ScopeDecision.REQUIRE_APPROVAL:
+                        logger.info(
+                            "POLICY DECISION [REQUIRE_APPROVAL: INTENT_VERIFICATION] | agent='%s' | tool='%s'",
+                            context.agent_id, context.tool_name,
+                        )
+                        return InterceptionDecision(
+                            status=InterceptionStatus.REQUIRE_APPROVAL,
+                            reason=f"Intent verification requires approval: {iv_result.reason}",
+                        )
+        except Exception as iv_exc:
+            logger.error("Intent verification check failed (fail-open): %s", iv_exc)
+
+        # 3. Validate Tool Arguments
         arg_rules = self.repository.get_argument_rules(context.tool_name)
         if arg_rules:
             violation = ArgumentValidator.validate_tool_arguments(
@@ -90,7 +136,7 @@ class PolicyEngine(BasePolicy):
                     reason=f"Argument validation failed: {violation}",
                 )
 
-        # 3. Check Sensitive Action / Approval Requirement
+        # 4. Check Sensitive Action / Approval Requirement
         if matching_policy and matching_policy.decision == PolicyDecisionType.REQUIRE_APPROVAL:
             logger.info(
                 "POLICY DECISION [REQUIRE_APPROVAL] | agent='%s' | tool='%s' | reason='%s'",
@@ -103,7 +149,7 @@ class PolicyEngine(BasePolicy):
                 reason=matching_policy.reason,
             )
 
-        # 4. Contextual Risk Assessment (Phase 2.4)
+        # 5. Contextual Risk Assessment (Phase 2.4)
         from app.config import settings
         from app.risk_engine.engine import risk_engine
         if getattr(settings, "risk_engine_enabled", True):
@@ -133,7 +179,7 @@ class PolicyEngine(BasePolicy):
                     reason=f"Contextual risk score {risk_assessment.risk_score}/100 ({risk_assessment.risk_level.value}) mandates human approval: {risk_assessment.explanation}",
                 )
 
-        # 5. Default Allow
+        # 6. Default Allow
         reason = matching_policy.reason if matching_policy else "Authorized by default security policy."
         logger.info(
             "POLICY DECISION [ALLOW] | agent='%s' | tool='%s'",

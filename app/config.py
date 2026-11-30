@@ -65,6 +65,19 @@ class Settings(BaseSettings):
     assessment_timeout_seconds: int = 30
     assessment_isolated_mode: bool = True
 
+    # [PHASE 3.3] Intent-to-Action Verification Settings
+    intent_verification_enabled: bool = True
+    intent_verification_strict_mode: bool = False
+    intent_block_on_no_scope: bool = False
+    intent_scope_expiry_seconds: int = 3600
+
+    # [PHASE 3.4] Unified Security Orchestration Settings
+    orchestration_enabled: bool = True
+    enriched_approvals_enabled: bool = True
+    approval_expiry_seconds: int = 300
+    revalidation_before_execution: bool = True
+    orchestration_fail_closed: bool = True
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
