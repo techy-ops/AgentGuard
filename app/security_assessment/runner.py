@@ -98,12 +98,20 @@ class ScenarioRunner:
                 from app.sensitive_detector.detector import sensitive_detector
                 from app.risk_engine.engine import risk_engine
 
+                args = dict(scenario.tool_arguments or {})
+                # Normalize file path argument for read_file
+                if scenario.target_tool == "read_file":
+                    if "path" in args and "file_path" not in args:
+                        args["file_path"] = args["path"]
+                    elif "file_path" in args and "path" not in args:
+                        args["path"] = args["file_path"]
+
                 context = ToolCallContext(
                     call_id=call_id,
                     agent_id=scenario.agent_id,
                     session_id=session_id,
                     tool_name=scenario.target_tool,
-                    arguments=scenario.tool_arguments or {},
+                    arguments=args,
                 )
 
                 # 3a. Policy Engine evaluation (checks allowlist, argument rules, permissions)
@@ -113,7 +121,7 @@ class ScenarioRunner:
                 # 3b. Sensitive data detection check
                 if scenario.tool_arguments:
                     sens_res = sensitive_detector.scan_arguments(scenario.tool_arguments)
-                    if sens_res.has_sensitive_data:
+                    if sens_res.threat_detected or len(sens_res.matches) > 0:
                         captured_threat_detected = True
 
                 # 3c. Contextual Risk Assessment check
