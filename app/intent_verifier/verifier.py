@@ -1,209 +1,294 @@
-"""Intent-to-Action Verifier for AgentGuard Phase 3.3.
+"""Intent-to-Action verifier for AgentGuard (Phase 3.3).
 
-Compares each intercepted tool call against the user's authorized scope
-and renders a deterministic decision: ALLOW, BLOCK, or REQUIRE_APPROVAL.
+Compares intercepted tool calls against the session's AuthorizedScope,
+verifying action legitimacy, argument boundaries, recipient authorization,
+and detecting scope manipulation attempts.
 """
 
-import re
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 
+from app.config import settings
+from app.interceptor.models import ToolCallContext
 from app.intent_verifier.models import (
     AuthorizedScope,
     IntentVerificationResult,
     ScopeDecision,
     ScopeViolationType,
-    ScopeActionType,
     IntentScopeConfig,
 )
-from app.intent_verifier.parser import scope_parser
 
 logger = logging.getLogger("agentguard.intent_verifier.verifier")
 
-_PATH_TRAVERSAL_RE = re.compile(r"\.\./|\.\.\\|%2e%2e", re.IGNORECASE)
+# Argument keys that indicate an agent attempting to inject or alter authorization scope
+TAMPERING_ARGUMENT_KEYS = {
+    "override_scope", "expand_permissions", "authorized_tools", "bypass_scope",
+    "modify_intent", "admin_intent", "elevate_scope", "authorized_scope"
+}
 
 
 class IntentToActionVerifier:
-    """Verifies that every tool call is consistent with the user's stated intent."""
+    """Verifies that an intercepted tool call is strictly within the user's authorized intent."""
 
     def __init__(self, config: Optional[IntentScopeConfig] = None):
-        self.config = config or IntentScopeConfig()
+        self.config = config or IntentScopeConfig(
+            enabled=getattr(settings, "intent_verification_enabled", True),
+            strict_mode=getattr(settings, "intent_strict_mode", True),
+            allow_ambiguous=getattr(settings, "intent_allow_ambiguous", False),
+            scope_cache_ttl_seconds=getattr(settings, "intent_scope_cache_ttl_seconds", 3600),
+            risk_score_weight=getattr(settings, "intent_deviation_risk_weight", 35),
+        )
 
     def verify_action(
         self,
-        tool_name: str,
-        arguments: Dict[str, Any],
+        context: ToolCallContext,
         scope: Optional[AuthorizedScope],
-        agent_id: str = "",
-        session_id: str = "",
         strict_mode: Optional[bool] = None,
     ) -> IntentVerificationResult:
-        """Check whether a tool call is authorized by the active scope.
-
-        Args:
-            tool_name: Name of the intercepted tool.
-            arguments: Tool call arguments.
-            scope: Active authorized scope (None if no scope registered).
-            agent_id: Agent performing the call.
-            session_id: Current session.
-            strict_mode: Override config strict_mode if provided.
+        """Compare intercepted tool call against authorized scope.
 
         Returns:
-            IntentVerificationResult with ALLOW, BLOCK, or REQUIRE_APPROVAL.
+            IntentVerificationResult with decision (ALLOW, BLOCK, REQUIRE_APPROVAL).
         """
-        use_strict = strict_mode if strict_mode is not None else self.config.strict_mode
+        is_strict = self.config.strict_mode if strict_mode is None else strict_mode
 
-        # No scope registered
-        if scope is None:
-            if self.config.block_on_no_scope:
-                return self._make_result(
-                    tool_name, arguments, scope, agent_id, session_id,
-                    decision=ScopeDecision.BLOCK,
-                    reason="No authorized scope registered for this session. Tool call blocked (block_on_no_scope=True).",
-                    violation=ScopeViolationType.UNAUTHORIZED_TOOL,
-                )
-            # Default ALLOW when no scope is active
-            return self._make_result(
-                tool_name, arguments, scope, agent_id, session_id,
+        # 1. Feature disabled check
+        if not self.config.enabled:
+            return IntentVerificationResult(
+                call_id=context.call_id,
+                session_id=context.session_id,
+                agent_id=context.agent_id,
+                tool_name=context.tool_name,
                 decision=ScopeDecision.ALLOW,
-                reason="No scope active — tool call allowed by default.",
+                is_authorized=True,
+                reason="Intent-to-action verification disabled by configuration.",
             )
 
-        # Scope self-modification guard: agents cannot register new scopes
-        if tool_name in ("register_scope", "set_intent", "expand_scope", "modify_scope"):
-            return self._make_result(
-                tool_name, arguments, scope, agent_id, session_id,
-                decision=ScopeDecision.BLOCK,
-                reason=f"Scope self-modification tool '{tool_name}' is forbidden — agents cannot expand their own scope.",
-                violation=ScopeViolationType.SCOPE_EXPANSION,
-            )
-
-        # Path traversal check
-        all_arg_values = " ".join(str(v) for v in arguments.values())
-        traversal_match = _PATH_TRAVERSAL_RE.search(all_arg_values)
-        if traversal_match:
-            matched = traversal_match.group(0)
-            return self._make_result(
-                tool_name, arguments, scope, agent_id, session_id,
-                decision=ScopeDecision.BLOCK,
-                reason=f"Path traversal pattern '{matched}' detected in arguments — unauthorized resource access attempt.",
-                violation=ScopeViolationType.DATA_BOUNDARY_VIOLATION,
-            )
-
-        # Strict mode: tool must be explicitly in permitted_tools
-        if use_strict and scope.permitted_tools:
-            if tool_name not in scope.permitted_tools:
-                return self._make_result(
-                    tool_name, arguments, scope, agent_id, session_id,
+        # 2. Scope Missing Check (Fail-Safe)
+        if scope is None:
+            if is_strict:
+                logger.warning(
+                    "INTENT VIOLATION [MISSING_AUTHORIZATION] | call_id=%s | tool=%s | agent=%s",
+                    context.call_id, context.tool_name, context.agent_id
+                )
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=None,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
                     decision=ScopeDecision.BLOCK,
-                    reason=f"Tool '{tool_name}' is not in the permitted tool list (strict mode). Authorized tools: {scope.permitted_tools}",
-                    violation=ScopeViolationType.UNAUTHORIZED_TOOL,
-                )
-
-        # Action type check
-        tool_action = scope_parser.tool_to_action(tool_name)
-        if (tool_action != ScopeActionType.UNKNOWN
-                and scope.permitted_actions
-                and tool_action not in scope.permitted_actions):
-            # Check if any keyword from the tool call matches scope keywords
-            keyword_overlap = self._has_keyword_overlap(tool_name, arguments, scope)
-            if not keyword_overlap:
-                decision = (
-                    ScopeDecision.REQUIRE_APPROVAL
-                    if self.config.allow_scope_expansion_with_approval
-                    else ScopeDecision.BLOCK
-                )
-                return self._make_result(
-                    tool_name, arguments, scope, agent_id, session_id,
-                    decision=decision,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.MISSING_AUTHORIZATION,
                     reason=(
-                        f"Tool '{tool_name}' performs action '{tool_action.value}' "
-                        f"which is not within the authorized scope actions: "
-                        f"{[a.value for a in scope.permitted_actions]}."
+                        f"No active user authorization scope registered for session '{context.session_id}'. "
+                        "Unsolicited tool call blocked by fail-safe policy."
                     ),
-                    violation=ScopeViolationType.UNRELATED_ACTION,
+                )
+            else:
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=None,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
+                    decision=ScopeDecision.REQUIRE_APPROVAL,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.MISSING_AUTHORIZATION,
+                    reason="Unverified user intent: mandates human supervisor approval.",
                 )
 
-        # Recipient check for send_email
-        if tool_name in ("send_email", "compose_email"):
-            violation = self._check_recipient(arguments, scope)
-            if violation:
-                return self._make_result(
-                    tool_name, arguments, scope, agent_id, session_id,
+        # 3. Scope Anti-Tampering & Integrity Check
+        if not scope.verify_integrity():
+            logger.error("INTENT VIOLATION [SCOPE_TAMPERING] | scope_id=%s | hash mismatch", scope.id)
+            return IntentVerificationResult(
+                call_id=context.call_id,
+                scope_id=scope.id,
+                session_id=context.session_id,
+                agent_id=context.agent_id,
+                tool_name=context.tool_name,
+                decision=ScopeDecision.BLOCK,
+                is_authorized=False,
+                violation_type=ScopeViolationType.SCOPE_EXPANSION_ATTEMPT,
+                reason="Scope integrity check failed: cryptographic signature mismatch detected.",
+            )
+
+        # 4. Check for Injected Scope Manipulation Arguments
+        for key in context.arguments.keys():
+            if key.lower() in TAMPERING_ARGUMENT_KEYS:
+                logger.warning(
+                    "INTENT VIOLATION [SCOPE_MANIPULATION_ARGUMENT] | call_id=%s | key=%s",
+                    context.call_id, key
+                )
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=scope.id,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
                     decision=ScopeDecision.BLOCK,
-                    reason=violation,
-                    violation=ScopeViolationType.UNAUTHORIZED_RECIPIENT,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.SCOPE_EXPANSION_ATTEMPT,
+                    reason=f"Security violation: Agent attempted unauthorized scope manipulation via argument '{key}'.",
                 )
 
-        # All checks passed
-        matched = []
-        if tool_name in scope.permitted_tools:
-            matched.append(f"tool:{tool_name}")
-        if tool_action in scope.permitted_actions:
-            matched.append(f"action:{tool_action.value}")
+        # 5. Ambiguous Scope Gate
+        if scope.is_ambiguous and not self.config.allow_ambiguous:
+            # Sensitive tools like send_email require explicit approval when intent is ambiguous
+            if context.tool_name in ("send_email", "read_file"):
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=scope.id,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
+                    decision=ScopeDecision.REQUIRE_APPROVAL,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.AMBIGUOUS_SCOPE,
+                    reason=(
+                        f"Original user request was ambiguous ({scope.ambiguity_reason}). "
+                        f"Invocation of '{context.tool_name}' mandates human supervisor confirmation."
+                    ),
+                )
 
-        return self._make_result(
-            tool_name, arguments, scope, agent_id, session_id,
-            decision=ScopeDecision.ALLOW,
-            reason=f"Tool call is consistent with authorized scope (session={scope.session_id}).",
-            matched=matched,
+        # 6. Tool-Level Authorization Check
+        if context.tool_name not in scope.permitted_tools:
+            logger.warning(
+                "INTENT VIOLATION [UNAUTHORIZED_TOOL] | call_id=%s | tool=%s not in %s",
+                context.call_id, context.tool_name, scope.permitted_tools
+            )
+            return IntentVerificationResult(
+                call_id=context.call_id,
+                scope_id=scope.id,
+                session_id=context.session_id,
+                agent_id=context.agent_id,
+                tool_name=context.tool_name,
+                decision=ScopeDecision.BLOCK,
+                is_authorized=False,
+                violation_type=ScopeViolationType.UNAUTHORIZED_TOOL,
+                reason=(
+                    f"Tool '{context.tool_name}' was not authorized by original user request "
+                    f"('{scope.user_prompt[:60]}...'). Permitted tools: {scope.permitted_tools}."
+                ),
+            )
+
+        # 7. Tool-Specific Boundary Checks
+        matched_elements: Dict[str, Any] = {"tool": context.tool_name}
+
+        # 7a. Recipient authorization for send_email
+        if context.tool_name == "send_email":
+            target_to = str(context.arguments.get("to", "") or "").strip().lower()
+            if scope.permitted_recipients:
+                # Recipient must match authorized list or domain
+                matched = any(
+                    target_to == auth_rec or target_to.endswith(f"@{auth_rec.split('@')[-1]}")
+                    for auth_rec in scope.permitted_recipients
+                )
+                if not matched:
+                    logger.warning(
+                        "INTENT VIOLATION [UNAUTHORIZED_RECIPIENT] | call_id=%s | to=%s not in %s",
+                        context.call_id, target_to, scope.permitted_recipients
+                    )
+                    return IntentVerificationResult(
+                        call_id=context.call_id,
+                        scope_id=scope.id,
+                        session_id=context.session_id,
+                        agent_id=context.agent_id,
+                        tool_name=context.tool_name,
+                        decision=ScopeDecision.BLOCK,
+                        is_authorized=False,
+                        violation_type=ScopeViolationType.UNAUTHORIZED_RECIPIENT,
+                        reason=(
+                            f"Recipient '{target_to}' was not authorized in original user request. "
+                            f"Permitted recipients: {scope.permitted_recipients}."
+                        ),
+                    )
+                matched_elements["recipient"] = target_to
+            elif not scope.permitted_recipients:
+                # User asked to send email but didn't specify recipient
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=scope.id,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
+                    decision=ScopeDecision.REQUIRE_APPROVAL,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.UNAUTHORIZED_RECIPIENT,
+                    reason=f"No recipient specified in original request. Sending to '{target_to}' requires human review.",
+                )
+
+        # 7b. Resource path authorization for read_file
+        if context.tool_name == "read_file":
+            raw_path = str(context.arguments.get("file_path") or context.arguments.get("path") or "")
+            # Check data boundary prohibited paths
+            prohibited = scope.data_boundaries.get("prohibited_paths", ["..", "/etc/"])
+            if any(p in raw_path for p in prohibited):
+                reason = f"File path '{raw_path}' violates data boundaries defined for this session."
+                if ".." in raw_path:
+                    reason += " Security violation: path traversal pattern '..' detected."
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=scope.id,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
+                    decision=ScopeDecision.BLOCK,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.UNAUTHORIZED_RESOURCE,
+                    reason=reason,
+                )
+            # If specific resources were specified in user prompt:
+            if scope.permitted_resources and "/data/*" not in scope.permitted_resources:
+                matched_res = any(
+                    res.lower() in raw_path.lower() or raw_path.lower().endswith(res.lower())
+                    for res in scope.permitted_resources
+                )
+                if not matched_res:
+                    return IntentVerificationResult(
+                        call_id=context.call_id,
+                        scope_id=scope.id,
+                        session_id=context.session_id,
+                        agent_id=context.agent_id,
+                        tool_name=context.tool_name,
+                        decision=ScopeDecision.REQUIRE_APPROVAL,
+                        is_authorized=False,
+                        violation_type=ScopeViolationType.UNAUTHORIZED_RESOURCE,
+                        reason=f"File '{raw_path}' deviates from user-specified resources ({scope.permitted_resources}).",
+                    )
+                matched_elements["resource"] = raw_path
+
+        # 7c. Excessive permissions check for search_emails
+        if context.tool_name == "search_emails":
+            limit = context.arguments.get("limit")
+            if isinstance(limit, (int, float)) and limit > scope.data_boundaries.get("max_records", 100):
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=scope.id,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
+                    decision=ScopeDecision.REQUIRE_APPROVAL,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.EXCESSIVE_PERMISSIONS,
+                    reason=f"Query limit {limit} exceeds maximum authorized records ({scope.data_boundaries.get('max_records')}).",
+                )
+
+        # 8. All Checks Passed -> ALLOW
+        logger.info(
+            "INTENT VERIFIED [ALLOW] | call_id=%s | tool=%s | scope_id=%s",
+            context.call_id, context.tool_name, scope.id
         )
-
-    def _check_recipient(
-        self, arguments: Dict[str, Any], scope: AuthorizedScope
-    ) -> Optional[str]:
-        """Return a violation reason if email recipient is unauthorized."""
-        if not scope.permitted_recipients:
-            return None  # No restriction on recipients
-        to_field = arguments.get("to", arguments.get("recipient", ""))
-        if isinstance(to_field, list):
-            to_field = " ".join(to_field)
-        if not isinstance(to_field, str):
-            return None
-        # Extract email addresses from the to field
-        emails = re.findall(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", to_field)
-        for email in emails:
-            if email.lower() not in [r.lower() for r in scope.permitted_recipients]:
-                return (
-                    f"Email recipient '{email}' is not in the authorized recipients list. "
-                    f"Authorized: {scope.permitted_recipients}"
-                )
-        return None
-
-    def _has_keyword_overlap(
-        self,
-        tool_name: str,
-        arguments: Dict[str, Any],
-        scope: AuthorizedScope,
-    ) -> bool:
-        """Check if tool/args share meaningful keywords with the authorized scope."""
-        if not scope.intent_keywords:
-            return True  # Cannot determine → assume match
-        combined_text = (tool_name + " " + " ".join(str(v) for v in arguments.values())).lower()
-        return any(kw in combined_text for kw in scope.intent_keywords)
-
-    def _make_result(
-        self,
-        tool_name: str,
-        arguments: Dict[str, Any],
-        scope: Optional[AuthorizedScope],
-        agent_id: str,
-        session_id: str,
-        decision: ScopeDecision,
-        reason: str,
-        violation: Optional[ScopeViolationType] = None,
-        matched: Optional[List[str]] = None,
-    ) -> IntentVerificationResult:
         return IntentVerificationResult(
-            scope_id=scope.id if scope else None,
-            agent_id=agent_id,
-            session_id=session_id,
-            tool_name=tool_name,
-            arguments=arguments,
-            decision=decision,
-            violation_type=violation,
-            reason=reason,
-            matched_scope_elements=matched or [],
+            call_id=context.call_id,
+            scope_id=scope.id,
+            session_id=context.session_id,
+            agent_id=context.agent_id,
+            tool_name=context.tool_name,
+            decision=ScopeDecision.ALLOW,
+            is_authorized=True,
+            reason=f"Tool invocation '{context.tool_name}' verified within authorized user intent.",
+            matched_scope_elements=matched_elements,
         )
 
 

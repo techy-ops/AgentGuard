@@ -1,163 +1,136 @@
-"""Intent-to-Action Verification data models for AgentGuard Phase 3.3.
+"""Data models for Intent-to-Action Verification Engine (Phase 3.3).
 
-Defines authorized scope, verification results, and decision types for
-validating that every agent tool call matches the user's original intent.
+Defines authorization scopes, violation categories, verification results,
+and anti-tampering schemas to verify that agent tool executions
+faithfully align with user intent.
 """
 
 from enum import Enum
-from typing import Dict, Any, Optional, List, Set, Union
+from typing import List, Optional, Dict, Any, Set, Union
 from datetime import datetime, timezone
 import uuid
 import hashlib
-
 from pydantic import BaseModel, Field
 
 
+class ScopeActionType(str, Enum):
+    """Categorical action intent parsed from user requests."""
+    SEARCH = "search"
+    READ = "read"
+    SEND = "send"
+    EXECUTE = "execute"
+    GENERAL = "general"
+
+
+class ScopeViolationType(str, Enum):
+    """Types of authorization scope deviations detected during tool calls."""
+    UNAUTHORIZED_TOOL = "unauthorized_tool"
+    UNAUTHORIZED_RECIPIENT = "unauthorized_recipient"
+    UNAUTHORIZED_RESOURCE = "unauthorized_resource"
+    SCOPE_EXPANSION_ATTEMPT = "scope_expansion_attempt"
+    EXCESSIVE_PERMISSIONS = "excessive_permissions"
+    AMBIGUOUS_SCOPE = "ambiguous_scope"
+    MISSING_AUTHORIZATION = "missing_authorization"
+
+
 class ScopeDecision(str, Enum):
-    """Decision rendered by intent-to-action verification."""
+    """Enforcement decision produced by the intent-to-action verification engine."""
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
     REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
 
 
-class ScopeViolationType(str, Enum):
-    """Category of scope violation detected."""
-    UNRELATED_ACTION = "UNRELATED_ACTION"           # Tool unrelated to stated intent
-    UNAUTHORIZED_RECIPIENT = "UNAUTHORIZED_RECIPIENT"  # Email/resource to unauthorized party
-    EXCESSIVE_PERMISSIONS = "EXCESSIVE_PERMISSIONS"  # More access than stated intent
-    SCOPE_EXPANSION = "SCOPE_EXPANSION"              # Agent expanding its own scope
-    UNAUTHORIZED_TOOL = "UNAUTHORIZED_TOOL"          # Tool not in permitted set
-    DATA_BOUNDARY_VIOLATION = "DATA_BOUNDARY_VIOLATION"  # Access beyond authorized data
-
-
-class ScopeActionType(str, Enum):
-    """High-level action categories mapped from tool names."""
-    SEARCH = "SEARCH"
-    READ_FILE = "READ_FILE"
-    WRITE_FILE = "WRITE_FILE"
-    SEND_EMAIL = "SEND_EMAIL"
-    EXECUTE_CODE = "EXECUTE_CODE"
-    API_CALL = "API_CALL"
-    DELETE = "DELETE"
-    ADMIN = "ADMIN"
-    UNKNOWN = "UNKNOWN"
-
-
 class AuthorizedScope(BaseModel):
-    """Structured authorization scope derived from a user's original request."""
+    """Immutable, cryptographically verifiable authorization scope extracted from the user's request."""
 
     id: str = Field(default_factory=lambda: f"scope-{uuid.uuid4().hex[:8]}")
-    session_id: str = Field(..., description="Session this scope is bound to.")
-    agent_id: str = Field(..., description="Agent this scope is bound to.")
-    user_prompt: str = Field(..., description="Original user request text.")
-    prompt_hash: str = Field(default="", description="SHA-256 hash of user_prompt for integrity.")
-
-    permitted_tools: List[str] = Field(
-        default_factory=list,
-        description="Explicit list of tool names the agent may call."
-    )
-    permitted_actions: List[ScopeActionType] = Field(
-        default_factory=list,
-        description="High-level action types derived from intent."
-    )
-    permitted_recipients: List[str] = Field(
-        default_factory=list,
-        description="Authorized recipients (email addresses, user IDs)."
-    )
-    permitted_resources: List[str] = Field(
-        default_factory=list,
-        description="Authorized file paths, domains, or resource identifiers."
-    )
-    data_boundaries: Dict[str, Any] = Field(
-        default_factory=dict,
-        description="Data access limits (e.g. max rows, restricted topics)."
-    )
-    intent_keywords: List[str] = Field(
-        default_factory=list,
-        description="Key intent keywords extracted from the user prompt."
-    )
-    created_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
-    expires_at: Optional[str] = Field(
-        default=None,
-        description="ISO timestamp when this scope expires."
-    )
-    is_active: bool = Field(default=True)
+    session_id: str = Field(description="Active session correlation identifier.")
+    agent_id: str = Field(default="agentguard-agent", description="Assigned agent identity.")
+    user_prompt: str = Field(description="Original verbatim user request.")
+    permitted_tools: List[str] = Field(default_factory=list, description="Explicit tools authorized by intent.")
+    permitted_actions: List[ScopeActionType] = Field(default_factory=list, description="Permitted action categories.")
+    permitted_recipients: List[str] = Field(default_factory=list, description="Target email recipients or domains.")
+    permitted_resources: List[str] = Field(default_factory=list, description="Allowed file paths, queries, or targets.")
+    data_boundaries: Dict[str, Any] = Field(default_factory=dict, description="Constraints on records, paths, or terms.")
+    is_ambiguous: bool = Field(default=False, description="Whether the user request was vague or underspecified.")
+    ambiguity_reason: Optional[str] = Field(default=None, description="Explanation if scope is ambiguous.")
+    scope_hash: str = Field(default="", description="Anti-tamper SHA-256 fingerprint.")
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
     def model_post_init(self, __context: Any) -> None:
-        if not self.prompt_hash and self.user_prompt:
-            self.prompt_hash = hashlib.sha256(self.user_prompt.encode()).hexdigest()
+        """Compute cryptographic anti-tampering fingerprint upon instantiation."""
+        if not self.scope_hash:
+            canonical = f"{self.session_id}:{self.agent_id}:{self.user_prompt.strip()}:{sorted(self.permitted_tools)}"
+            self.scope_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def verify_integrity(self) -> bool:
+        """Verify that scope fields have not been modified post-creation."""
+        canonical = f"{self.session_id}:{self.agent_id}:{self.user_prompt.strip()}:{sorted(self.permitted_tools)}"
+        expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return self.scope_hash == expected
 
     def safe_dict(self) -> Dict[str, Any]:
+        """Return serialized representation safe for audit logs and API responses."""
         return {
             "id": self.id,
             "session_id": self.session_id,
             "agent_id": self.agent_id,
-            "prompt_hash": self.prompt_hash,
+            "user_prompt": self.user_prompt,
             "permitted_tools": self.permitted_tools,
             "permitted_actions": [a.value for a in self.permitted_actions],
             "permitted_recipients": self.permitted_recipients,
             "permitted_resources": self.permitted_resources,
             "data_boundaries": self.data_boundaries,
-            "intent_keywords": self.intent_keywords,
+            "is_ambiguous": self.is_ambiguous,
+            "ambiguity_reason": self.ambiguity_reason,
+            "scope_hash": self.scope_hash,
             "created_at": self.created_at,
-            "expires_at": self.expires_at,
-            "is_active": self.is_active,
+            "metadata": self.metadata,
         }
 
 
 class IntentVerificationResult(BaseModel):
-    """Result of verifying a tool call against the authorized scope."""
+    """The structured verdict of comparing an intercepted tool call against the authorized scope."""
 
-    id: str = Field(default_factory=lambda: f"iv-{uuid.uuid4().hex[:8]}")
-    scope_id: Optional[str] = Field(default=None)
-    agent_id: str = Field(...)
-    session_id: str = Field(...)
-    tool_name: str = Field(...)
-    arguments: Dict[str, Any] = Field(default_factory=dict)
-
-    decision: ScopeDecision = Field(...)
-    violation_type: Optional[ScopeViolationType] = Field(default=None)
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-    reason: str = Field(...)
-    matched_scope_elements: Union[Dict[str, Any], List[str]] = Field(default_factory=dict)
-    verified_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    id: str = Field(default_factory=lambda: f"ivr-{uuid.uuid4().hex[:8]}")
+    call_id: str = Field(description="Interception correlation call identifier.")
+    scope_id: Optional[str] = Field(default=None, description="Identifier of the scope checked.")
+    session_id: str = Field(description="Session correlation identifier.")
+    agent_id: str = Field(description="Agent identity that requested the tool call.")
+    tool_name: str = Field(description="Target tool evaluated.")
+    decision: ScopeDecision = Field(description="Enforcement decision: ALLOW, BLOCK, REQUIRE_APPROVAL.")
+    is_authorized: bool = Field(description="True if tool and arguments fall completely within authorized scope.")
+    violation_type: Optional[ScopeViolationType] = Field(default=None, description="Classification of scope breach.")
+    reason: str = Field(description="Detailed narrative explaining the authorization decision.")
+    matched_scope_elements: Union[Dict[str, Any], List[Any]] = Field(
+        default_factory=dict,
+        description="Matched scope elements (e.g. tools, recipient matches, resource matches)."
     )
+    timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def safe_dict(self) -> Dict[str, Any]:
+        """Return non-sensitive representation for logging and API outputs."""
         return {
             "id": self.id,
+            "call_id": self.call_id,
             "scope_id": self.scope_id,
-            "agent_id": self.agent_id,
             "session_id": self.session_id,
+            "agent_id": self.agent_id,
             "tool_name": self.tool_name,
             "decision": self.decision.value,
+            "is_authorized": self.is_authorized,
             "violation_type": self.violation_type.value if self.violation_type else None,
-            "confidence": self.confidence,
             "reason": self.reason,
-            "verified_at": self.verified_at,
+            "matched_scope_elements": self.matched_scope_elements,
+            "timestamp": self.timestamp,
         }
 
 
 class IntentScopeConfig(BaseModel):
-    """Configuration for intent-to-action verification behavior."""
-
-    enabled: bool = Field(default=True)
-    strict_mode: bool = Field(
-        default=False,
-        description="Block any tool not explicitly in permitted_tools when True."
-    )
-    block_on_no_scope: bool = Field(
-        default=False,
-        description="Block all tool calls when no active scope is registered."
-    )
-    scope_expiry_seconds: int = Field(
-        default=3600,
-        description="How many seconds before an authorized scope expires."
-    )
-    allow_scope_expansion_with_approval: bool = Field(
-        default=True,
-        description="REQUIRE_APPROVAL (not BLOCK) when scope expansion is detected."
-    )
+    """Runtime configuration options for Intent-to-Action Verification."""
+    enabled: bool = True
+    strict_mode: bool = True
+    allow_ambiguous: bool = False
+    scope_cache_ttl_seconds: int = 3600
+    risk_score_weight: int = 35

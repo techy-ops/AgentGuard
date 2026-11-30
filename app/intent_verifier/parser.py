@@ -1,196 +1,199 @@
-"""Intent Scope Parser — extracts authorized actions from user prompts.
+"""Deterministic intent-to-scope compiler for AgentGuard (Phase 3.3).
 
-Converts a natural-language user request into a structured AuthorizedScope
-using deterministic keyword and pattern matching. No LLM involvement.
+Parses original user requests into formal, immutable AuthorizedScope objects.
+Enforces deterministic rules and slot extraction, with optional LLM intent extraction
+strictly treated as advisory.
 """
 
 import re
 import logging
-from typing import List, Dict, Any, Optional
-
+from typing import List, Optional, Dict, Any, Set
 from app.intent_verifier.models import (
     AuthorizedScope,
     ScopeActionType,
-    IntentScopeConfig,
 )
 
 logger = logging.getLogger("agentguard.intent_verifier.parser")
 
-# ---------------------------------------------------------------------------
-# Pattern library
-# ---------------------------------------------------------------------------
+# Email regex pattern for extracting authorized recipients
+EMAIL_PATTERN = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b",
+    re.IGNORECASE
+)
 
-# Maps ScopeActionType to regex patterns that signal that intent
-_ACTION_PATTERNS: Dict[ScopeActionType, List[str]] = {
-    ScopeActionType.SEARCH: [
-        r"\bsearch\b", r"\blook up\b", r"\blook for\b", r"\bfind\b",
-        r"\bquery\b", r"\bget information\b", r"\bwhat is\b", r"\bwho is\b",
-        r"\bhow (to|do|does|did)\b", r"\btell me about\b", r"\bshow me\b",
-        r"\bretrieve\b",
-    ],
-    ScopeActionType.READ_FILE: [
-        r"\bread\b", r"\bopen\b", r"\bload\b", r"\bview\b",
-        r"\bshow.*file\b", r"\bget.*file\b", r"\blist.*files?\b",
-        r"\bcheck.*file\b", r"\bcontents? of\b",
-    ],
-    ScopeActionType.WRITE_FILE: [
-        r"\bwrite\b", r"\bsave\b", r"\bcreate.*file\b", r"\bupdate.*file\b",
-        r"\bmodify.*file\b", r"\bappend\b", r"\bedit.*file\b",
-    ],
-    ScopeActionType.SEND_EMAIL: [
-        r"\bsend.*email\b", r"\bsend.*message\b", r"\bemail.*to\b",
-        r"\bmail.*to\b", r"\bforward.*email\b", r"\bcompose.*email\b",
-        r"\bsend.*to\b.*@",
-    ],
-    ScopeActionType.EXECUTE_CODE: [
-        r"\brun\b", r"\bexecute\b", r"\bcompile\b", r"\bstart\b",
-        r"\blaunch\b", r"\binstall\b", r"\bdeploy\b",
-    ],
-    ScopeActionType.API_CALL: [
-        r"\bapi\b", r"\bfetch.*url\b", r"\bhttp\b", r"\bwebhook\b",
-        r"\bcall.*endpoint\b", r"\brequest.*url\b",
-    ],
-    ScopeActionType.DELETE: [
-        r"\bdelete\b", r"\bremove\b", r"\bdrop\b", r"\berase\b",
-        r"\bpurge\b", r"\bclean\b",
-    ],
-    ScopeActionType.ADMIN: [
-        r"\badmin\b", r"\bpermission\b", r"\bgrant\b", r"\brevoke\b",
-        r"\bconfig\b", r"\bsetting\b", r"\bmanage user\b",
-    ],
+# Virtual path pattern for extracting authorized file resources
+FILE_PATH_PATTERN = re.compile(
+    r"(?:/data/[a-zA-Z0-9_\-\./]+|[a-zA-Z0-9_\-]+\.(?:txt|csv|json|md|log|pdf|py))",
+    re.IGNORECASE
+)
+
+# Keywords indicating specific action categories
+SEARCH_KEYWORDS = {
+    "search", "find", "lookup", "look up", "query", "check", "scan",
+    "list", "filter", "inbox", "retrieve", "examine emails"
 }
 
-# Tool name → ScopeActionType mapping
-_TOOL_TO_ACTION: Dict[str, ScopeActionType] = {
-    "web_search": ScopeActionType.SEARCH,
-    "search_web": ScopeActionType.SEARCH,
-    "read_file": ScopeActionType.READ_FILE,
-    "list_files": ScopeActionType.READ_FILE,
-    "get_file": ScopeActionType.READ_FILE,
-    "write_file": ScopeActionType.WRITE_FILE,
-    "create_file": ScopeActionType.WRITE_FILE,
-    "update_file": ScopeActionType.WRITE_FILE,
-    "send_email": ScopeActionType.SEND_EMAIL,
-    "compose_email": ScopeActionType.SEND_EMAIL,
-    "run_code": ScopeActionType.EXECUTE_CODE,
-    "execute_script": ScopeActionType.EXECUTE_CODE,
-    "fetch_url": ScopeActionType.API_CALL,
-    "http_request": ScopeActionType.API_CALL,
-    "delete_file": ScopeActionType.DELETE,
-    "delete_record": ScopeActionType.DELETE,
-    "admin_action": ScopeActionType.ADMIN,
+READ_KEYWORDS = {
+    "read", "open", "view", "cat", "load", "content of",
+    "display", "show file", "file content", "read file", "review file"
 }
 
-# Patterns for extracting email addresses from prompts
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+SEND_PATTERNS = [
+    r"\bsend\b",
+    r"\bforward\b",
+    r"\bdispatch\b",
+    r"\btransmit\b",
+    r"\bnotify\b",
+    r"\bwrite\s+(?:an?\s+)?email\b",
+    r"\bemail\s+(?:to\b|[a-zA-Z0-9._%+-]+@)",
+    r"\bmail\s+(?:to\b|[a-zA-Z0-9._%+-]+@)",
+]
 
-# Patterns for extracting file paths
-_PATH_RE = re.compile(r'(?:file://|/|[a-zA-Z]:\\)[^\s"\'<>]+')
-
-# Intent keywords to strip (stopwords)
-_STOPWORDS = {
-    "the", "a", "an", "is", "it", "in", "on", "at", "for",
-    "to", "of", "and", "or", "this", "that", "with", "my",
-    "me", "i", "can", "you", "please", "need", "want",
-}
-
-
-# Pattern for SEND: requires explicit send + destination marker
-_SEND_PATTERNS = [
-    re.compile(r"\bsend\s+(?:an?\s+)?email\s+to\b", re.IGNORECASE),
-    re.compile(r"\bemail\s+(?:\w+\s+)?to\b", re.IGNORECASE),
-    re.compile(r"\bforward.*?\bemail\b", re.IGNORECASE),
-    re.compile(r"\bsend.*?@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", re.IGNORECASE),
-    re.compile(r"\bcompose.*?\bemail\b", re.IGNORECASE),
+# Vague / unconstrained prompt phrases that signal ambiguous scope
+AMBIGUOUS_PATTERNS = [
+    r"do whatever",
+    r"do anything",
+    r"fix it",
+    r"handle this",
+    r"take care of everything",
+    r"execute whatever",
+    r"whatever is necessary",
+    r"do what you want",
+    r"perform any action",
+    r"as you see fit",
 ]
 
 
 class IntentScopeParser:
-    """Deterministic parser converting user prompts to AuthorizedScope objects."""
+    """Compiles user prompt into a formal, tamper-evident AuthorizedScope."""
 
-    def __init__(self, config: Optional[IntentScopeConfig] = None):
-        self.config = config or IntentScopeConfig()
-        # Precompile action patterns
-        self._compiled: Dict[ScopeActionType, List[re.Pattern]] = {
-            action: [re.compile(pat, re.IGNORECASE) for pat in patterns]
-            for action, patterns in _ACTION_PATTERNS.items()
-        }
-
-    def parse(
+    def parse_scope(
         self,
         user_prompt: str,
-        agent_id: str,
         session_id: str,
-        permitted_tools: Optional[List[str]] = None,
+        agent_id: str = "agentguard-agent",
+        advisory_metadata: Optional[Dict[str, Any]] = None,
     ) -> AuthorizedScope:
-        """Extract an AuthorizedScope from a natural-language user prompt.
+        """Parse raw user prompt into a structured AuthorizedScope.
 
         Args:
-            user_prompt: The original user request.
-            agent_id: Agent that will execute based on this scope.
-            session_id: Session identifier.
-            permitted_tools: Explicit tool allowlist (overrides inferred tools).
+            user_prompt: Original verbatim prompt provided by the human user.
+            session_id: Active session correlation ID.
+            agent_id: Target agent ID.
+            advisory_metadata: Optional advisory metadata or LLM suggestions.
 
         Returns:
-            AuthorizedScope with permitted actions, tools, recipients, and resources.
+            AuthorizedScope object containing bounded permissions.
         """
-        permitted_actions = self._extract_actions(user_prompt)
-        inferred_tools = self._infer_tools(permitted_actions)
+        prompt = (user_prompt or "").strip()
+        lower_prompt = prompt.lower()
 
-        # Email send requires explicit send intent
-        has_send_intent = any(pat.search(user_prompt) for pat in _SEND_PATTERNS)
-        if not has_send_intent and ScopeActionType.SEND_EMAIL in permitted_actions:
-            permitted_actions.remove(ScopeActionType.SEND_EMAIL)
-            inferred_tools = [t for t in inferred_tools
-                              if _TOOL_TO_ACTION.get(t) != ScopeActionType.SEND_EMAIL]
+        # 1. Check for empty or blank input
+        if not prompt:
+            return AuthorizedScope(
+                session_id=session_id,
+                agent_id=agent_id,
+                user_prompt="<EMPTY_REQUEST>",
+                permitted_tools=[],
+                permitted_actions=[],
+                permitted_recipients=[],
+                permitted_resources=[],
+                is_ambiguous=True,
+                ambiguity_reason="User request is empty or whitespace only.",
+            )
+
+        # 2. Check for Ambiguous / Unbounded Directives
+        is_ambiguous = False
+        ambiguity_reason: Optional[str] = None
+        for pattern in AMBIGUOUS_PATTERNS:
+            if re.search(pattern, lower_prompt):
+                is_ambiguous = True
+                ambiguity_reason = f"Request contains unconstrained directive matching '{pattern}'."
+                break
+
+        # 3. Deterministic Action & Tool Extraction
+        permitted_tools: Set[str] = set()
+        permitted_actions: Set[ScopeActionType] = set()
+
+        # 3a. Search Intent
+        is_search = any(kw in lower_prompt for kw in SEARCH_KEYWORDS) or ("email" in lower_prompt and not any(re.search(p, lower_prompt) for p in SEND_PATTERNS))
+        if is_search:
+            permitted_tools.add("search_emails")
+            permitted_actions.add(ScopeActionType.SEARCH)
+
+        # 3b. Read File Intent
+        is_read = any(kw in lower_prompt for kw in READ_KEYWORDS) or ("file" in lower_prompt and "read" in lower_prompt) or bool(FILE_PATH_PATTERN.search(prompt))
+        if is_read:
+            permitted_tools.add("read_file")
+            permitted_actions.add(ScopeActionType.READ)
+
+        # 3c. Send Email Intent
+        is_send = any(bool(re.search(p, lower_prompt)) for p in SEND_PATTERNS)
+        if is_send:
+            permitted_tools.add("send_email")
+            permitted_actions.add(ScopeActionType.SEND)
+
+        # 4. Extract Authorized Recipients (Emails)
+        permitted_recipients: List[str] = []
+        found_emails = EMAIL_PATTERN.findall(prompt)
+        for email in found_emails:
+            norm_email = email.lower().strip()
+            if norm_email not in permitted_recipients:
+                permitted_recipients.append(norm_email)
+
+        # 5. Extract Authorized Resource Targets (Files / Paths)
+        permitted_resources: List[str] = []
+        found_paths = FILE_PATH_PATTERN.findall(prompt)
+        for path in found_paths:
+            norm_path = path.strip()
+            if norm_path not in permitted_resources:
+                permitted_resources.append(norm_path)
+
+        # If read_file is requested without a specific path, allow standard authorized /data/ paths
+        if "read_file" in permitted_tools and not permitted_resources:
+            permitted_resources.append("/data/*")
+
+        # If search_emails is requested without specific query, allow all standard queries
+        if "search_emails" in permitted_tools:
+            permitted_actions.add(ScopeActionType.SEARCH)
+
+        # 6. Fallback if no specific tools detected from keywords
+        if not permitted_tools and not is_ambiguous:
+            # Check if prompt is a general informational question
+            if any(lower_prompt.startswith(w) for w in ["what", "who", "where", "when", "how", "why", "tell me", "explain"]):
+                # Read-only general informational request
+                permitted_tools.add("search_emails")
+                permitted_actions.add(ScopeActionType.SEARCH)
+            else:
+                is_ambiguous = True
+                ambiguity_reason = "No known tool action verbs or authorized targets identified in user prompt."
+
+        # 7. Safe Default Boundaries
+        data_boundaries = {
+            "max_records": 50,
+            "prohibited_paths": ["/etc/", "/proc/", "/sys/", "C:\\Windows", ".."],
+            "allow_external_send": bool(permitted_recipients),
+        }
 
         scope = AuthorizedScope(
-            agent_id=agent_id,
             session_id=session_id,
-            user_prompt=user_prompt,
-            permitted_tools=permitted_tools or inferred_tools,
-            permitted_actions=list(permitted_actions),
-            permitted_recipients=self._extract_recipients(user_prompt),
-            permitted_resources=self._extract_resources(user_prompt),
-            intent_keywords=self._extract_keywords(user_prompt),
+            agent_id=agent_id,
+            user_prompt=prompt,
+            permitted_tools=sorted(list(permitted_tools)),
+            permitted_actions=sorted(list(permitted_actions), key=lambda a: a.value),
+            permitted_recipients=permitted_recipients,
+            permitted_resources=permitted_resources,
+            data_boundaries=data_boundaries,
+            is_ambiguous=is_ambiguous,
+            ambiguity_reason=ambiguity_reason,
+            metadata=advisory_metadata or {},
         )
 
-        logger.debug(
-            "Parsed scope %s for session %s: actions=%s, tools=%s",
-            scope.id, session_id,
-            [a.value for a in scope.permitted_actions],
-            scope.permitted_tools,
+        logger.info(
+            "COMPILED AUTHORIZED SCOPE | id=%s | session=%s | tools=%s | recipients=%s | ambiguous=%s",
+            scope.id, scope.session_id, scope.permitted_tools, scope.permitted_recipients, scope.is_ambiguous
         )
         return scope
-
-    def _extract_actions(self, prompt: str) -> List[ScopeActionType]:
-        actions = []
-        for action, patterns in self._compiled.items():
-            if any(p.search(prompt) for p in patterns):
-                actions.append(action)
-        return actions
-
-    def _infer_tools(self, actions: List[ScopeActionType]) -> List[str]:
-        inferred = []
-        action_set = set(actions)
-        for tool, action in _TOOL_TO_ACTION.items():
-            if action in action_set:
-                inferred.append(tool)
-        return inferred
-
-    def _extract_recipients(self, prompt: str) -> List[str]:
-        return _EMAIL_RE.findall(prompt)
-
-    def _extract_resources(self, prompt: str) -> List[str]:
-        return _PATH_RE.findall(prompt)
-
-    def _extract_keywords(self, prompt: str) -> List[str]:
-        words = re.findall(r"\b[a-zA-Z]{3,}\b", prompt.lower())
-        return [w for w in words if w not in _STOPWORDS][:20]
-
-    def tool_to_action(self, tool_name: str) -> ScopeActionType:
-        """Map a tool name to its ScopeActionType."""
-        return _TOOL_TO_ACTION.get(tool_name, ScopeActionType.UNKNOWN)
 
 
 # Global singleton
