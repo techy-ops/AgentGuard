@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     behavioral_model_persistence_path: str = "behavioral_models"  # Directory for saved models
     behavioral_risk_score_weight: int = 25           # Max score delta added to risk engine for CRITICAL anomaly
 
+    # [PHASE 3.2] Automated Defensive Security Assessment Engine Settings
+    assessment_engine_enabled: bool = True
+    assessment_max_steps_per_scenario: int = 10
+    assessment_timeout_seconds: int = 30
+    assessment_isolated_mode: bool = True
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
