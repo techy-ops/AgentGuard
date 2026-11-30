@@ -54,7 +54,11 @@ class SecurityOrchestrationPipeline:
                 from app.injection_detector.detector import injection_engine
                 # Build a text representation of the tool call for injection scanning
                 scan_text = f"{context.tool_name} {' '.join(str(v) for v in context.arguments.values())}"
-                injection_result = injection_engine.detect(scan_text)
+                injection_result = injection_engine.scan(
+                    prompt=scan_text,
+                    agent_id=context.agent_id,
+                    session_id=context.session_id,
+                )
                 findings["injection"] = injection_result
                 steps_completed.append("prompt_injection_check")
 
