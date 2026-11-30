@@ -239,39 +239,41 @@ class PolicyRepository:
                 )
             """)
 
-            # 11. [PHASE 3.3] Authorized Scopes table
+            # 11. [PHASE 3.3] Authorized Intent Scopes table
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS authorized_scopes (
                     id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
                     agent_id TEXT NOT NULL,
-                    prompt_hash TEXT NOT NULL,
+                    user_prompt TEXT NOT NULL,
                     permitted_tools_json TEXT NOT NULL,
                     permitted_actions_json TEXT NOT NULL,
                     permitted_recipients_json TEXT NOT NULL,
                     permitted_resources_json TEXT NOT NULL,
-                    intent_keywords_json TEXT NOT NULL,
                     data_boundaries_json TEXT NOT NULL,
+                    is_ambiguous INTEGER NOT NULL,
+                    ambiguity_reason TEXT,
+                    scope_hash TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    expires_at TEXT,
-                    is_active INTEGER NOT NULL DEFAULT 1
+                    metadata_json TEXT
                 )
             """)
 
-            # 12. [PHASE 3.3] Intent Verification Logs table
+            # 12. [PHASE 3.3] Intent-to-Action Verification Logs table
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS intent_verification_logs (
                     id TEXT PRIMARY KEY,
+                    call_id TEXT,
                     scope_id TEXT,
-                    agent_id TEXT NOT NULL,
                     session_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
                     tool_name TEXT NOT NULL,
-                    arguments_json TEXT NOT NULL,
                     decision TEXT NOT NULL,
                     violation_type TEXT,
-                    confidence REAL NOT NULL,
                     reason TEXT NOT NULL,
-                    verified_at TEXT NOT NULL
+                    matched_elements_json TEXT,
+                    arguments_json TEXT,
+                    timestamp TEXT NOT NULL
                 )
             """)
 

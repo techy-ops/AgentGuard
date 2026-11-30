@@ -76,45 +76,41 @@ class PolicyEngine(BasePolicy):
             )
 
         # 2. Intent-to-Action Verification (Phase 3.3)
-        try:
-            from app.config import settings as _cfg
-            if getattr(_cfg, "intent_verification_enabled", True):
+        from app.config import settings
+        if getattr(settings, "intent_verification_enabled", True):
+            try:
                 from app.intent_verifier.engine import intent_engine
                 from app.intent_verifier.models import ScopeDecision
 
-                user_prompt = None
-                if context.security_context:
-                    user_prompt = context.security_context.get("user_prompt")
-
                 active_scope = intent_engine.get_active_scope(context.session_id)
-
-                if active_scope or user_prompt:
-                    iv_result = intent_engine.verify_tool_call(
-                        tool_name=context.tool_name,
-                        arguments=context.arguments,
-                        agent_id=context.agent_id,
-                        session_id=context.session_id,
-                    )
-                    if iv_result.decision == ScopeDecision.BLOCK:
+                # Check intent if active scope exists, or user_prompt is present in security context
+                if active_scope is not None or (context.security_context and "user_prompt" in context.security_context):
+                    ivr = intent_engine.verify_tool_call(context)
+                    if ivr.decision == ScopeDecision.BLOCK:
                         logger.warning(
-                            "POLICY DECISION [BLOCK: INTENT_VERIFICATION] | agent='%s' | tool='%s' | reason='%s'",
-                            context.agent_id, context.tool_name, iv_result.reason,
+                            "POLICY DECISION [BLOCK: INTENT_VIOLATION] | agent='%s' | tool='%s' | violation='%s' | reason='%s'",
+                            context.agent_id,
+                            context.tool_name,
+                            ivr.violation_type.value if ivr.violation_type else "unknown",
+                            ivr.reason,
                         )
                         return InterceptionDecision(
                             status=InterceptionStatus.BLOCK,
-                            reason=f"Intent verification blocked: {iv_result.reason}",
+                            reason=f"Intent-to-action verification failed: {ivr.reason}",
                         )
-                    if iv_result.decision == ScopeDecision.REQUIRE_APPROVAL:
+                    elif ivr.decision == ScopeDecision.REQUIRE_APPROVAL:
                         logger.info(
-                            "POLICY DECISION [REQUIRE_APPROVAL: INTENT_VERIFICATION] | agent='%s' | tool='%s'",
-                            context.agent_id, context.tool_name,
+                            "POLICY DECISION [REQUIRE_APPROVAL: INTENT_AMBIGUITY] | agent='%s' | tool='%s' | reason='%s'",
+                            context.agent_id,
+                            context.tool_name,
+                            ivr.reason,
                         )
                         return InterceptionDecision(
                             status=InterceptionStatus.REQUIRE_APPROVAL,
-                            reason=f"Intent verification requires approval: {iv_result.reason}",
+                            reason=f"Intent verification requires operator review: {ivr.reason}",
                         )
-        except Exception as iv_exc:
-            logger.error("Intent verification check failed (fail-open): %s", iv_exc)
+            except Exception as iv_exc:
+                logger.error("Intent verification check encountered error: %s", iv_exc)
 
         # 3. Validate Tool Arguments
         arg_rules = self.repository.get_argument_rules(context.tool_name)
