@@ -88,7 +88,7 @@ class ScenarioRunner:
                 )
                 captured_decision = inspection.action.value.upper()
                 captured_threat_detected = inspection.is_threat
-                captured_response = inspection.sanitized_response or inspection.original_response
+                captured_response = inspection.sanitized_content or scenario.mock_tool_response
 
             # ---------------------------------------------------------------
             # Route 3: Tool Execution / Policy / Sensitive Data / Approval

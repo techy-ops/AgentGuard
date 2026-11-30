@@ -148,6 +148,7 @@ class PolicyEngine(BasePolicy):
 
 # Global singleton engine
 _policy_engine = PolicyEngine()
+policy_engine = _policy_engine
 
 
 def get_policy_engine() -> PolicyEngine:
