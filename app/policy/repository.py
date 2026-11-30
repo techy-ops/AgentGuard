@@ -239,6 +239,77 @@ class PolicyRepository:
                 )
             """)
 
+            # 11. [PHASE 3.3] Authorized Scopes table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS authorized_scopes (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    prompt_hash TEXT NOT NULL,
+                    permitted_tools_json TEXT NOT NULL,
+                    permitted_actions_json TEXT NOT NULL,
+                    permitted_recipients_json TEXT NOT NULL,
+                    permitted_resources_json TEXT NOT NULL,
+                    intent_keywords_json TEXT NOT NULL,
+                    data_boundaries_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+
+            # 12. [PHASE 3.3] Intent Verification Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS intent_verification_logs (
+                    id TEXT PRIMARY KEY,
+                    scope_id TEXT,
+                    agent_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    violation_type TEXT,
+                    confidence REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    verified_at TEXT NOT NULL
+                )
+            """)
+
+            # 13. [PHASE 3.4] Enriched Approvals table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS enriched_approvals (
+                    id TEXT PRIMARY KEY,
+                    approval_id TEXT NOT NULL,
+                    risk_score INTEGER,
+                    risk_level TEXT,
+                    risk_factors_json TEXT,
+                    intent_scope_id TEXT,
+                    intent_violation_type TEXT,
+                    behavioral_anomaly_score INTEGER,
+                    red_team_findings_json TEXT,
+                    enriched_reason TEXT,
+                    one_time_auth_token TEXT,
+                    expires_at TEXT,
+                    revalidated_at TEXT,
+                    revalidation_result TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # 14. [PHASE 3.4] Revalidation Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS revalidation_logs (
+                    id TEXT PRIMARY KEY,
+                    approval_id TEXT NOT NULL,
+                    passed INTEGER NOT NULL,
+                    risk_score INTEGER,
+                    risk_level TEXT,
+                    decision TEXT,
+                    reason TEXT,
+                    revalidated_at TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
