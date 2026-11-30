@@ -480,15 +480,64 @@ When a scenario fails, the engine generates a structured `VulnerabilityFinding` 
 
 ---
 
+## Phase 3.3 — Intent-to-Action Verification Engine
+
+### 1. User Intent Authorization Scope
+- **Deterministic Extraction**: Extracts allowed tools, action types (`SEARCH`, `READ`, `SEND`, `EXECUTE`, `GENERAL`), recipients, and resource boundaries from user requests.
+- **Cryptographic Anti-Tamper Fingerprints**: SHA-256 integrity hash prevents agents or callers from modifying or expanding their authorization scope.
+- **Ambiguity Detection**: Underspecified directives trigger operator confirmation (`REQUIRE_APPROVAL`).
+
+### 2. Policy Enforcement & Risk Integration
+- Enforces strict deterministic checks on every tool call before execution.
+- Detects unauthorized tools, out-of-boundary file paths, path traversal sequences (`..`), unauthorized email recipients, and argument tampering attempts.
+- Feeds intent deviation deltas into the contextual risk engine.
+
+### 3. Phase 3.3 REST API Endpoints
+- `POST /agent/security/verify-intent`: On-demand verification of tool call against session scope.
+- `GET /agent/security/scopes`: List registered intent scopes.
+- `GET /agent/security/scopes/{scope_id}`: Retrieve detailed scope definition.
+- `GET /agent/security/intent-logs`: Inspect verification audit logs.
+- `GET /agent/security/intent-config`: Retrieve runtime intent configuration.
+
+---
+
+## Phase 3.4 — Unified Security Orchestration Layer
+
+### 1. Unified Security Signal Aggregation
+- **Multi-Source Fusion**: Normalizes and correlates signals from Prompt Injection (2.1), Sensitive Data (2.2), Response Inspection (2.3), Contextual Risk (2.4), Behavioral DNA (3.1), Red Team (3.2), and Intent-to-Action Verification (3.3).
+- **Single Decision Pipeline**: Orchestrator executes all checks sequentially and renders `ALLOW`, `BLOCK`, or `REQUIRE_APPROVAL` with full reasoning.
+
+### 2. Enriched Human Approval Workflow
+- **Risk-Enriched Requests**: Extends approval requests with contributing risk factors, intent violation context, behavioral anomaly scores, and latest red-team findings.
+- **One-Time Authorization**: Generates cryptographically secure single-use tokens invalidated immediately upon execution.
+- **Configurable Expiry**: Approvals expire automatically after `APPROVAL_EXPIRY_SECONDS` (default: 300s), enforcing fail-closed security.
+- **Self-Approval Prevention**: Hard block (HTTP 403) prevents agents from approving their own actions.
+- **Pre-Execution Revalidation**: Live re-evaluation immediately before execution blocks actions if approval expired or risk escalated.
+
+### 3. Unified Agent Security Profile
+- Aggregates behavioral DNA baseline, red-team assessment metrics (detection rate, attack success rate, vulnerability count), and full audit history into a single agent security profile.
+
+### 4. Phase 3.4 REST API Endpoints
+- `POST /agent/security/orchestration-assess`: Run on-demand unified security evaluation.
+- `GET /agent/security/profile/{agent_id}`: Retrieve unified agent security profile.
+- `GET /agent/security/orchestration-config`: Inspect orchestration configuration and thresholds.
+- `GET /agent/approvals/{id}/enriched`: Retrieve enriched approval context.
+- `POST /agent/approvals/{id}/revalidate`: Pre-execution revalidation check.
+- `GET /agent/security/outcomes`: Audit trail of revalidations and enriched approvals.
+
+---
+
 ## Testing & Verification
 
-### Pytest Test Suite (194 Tests)
-Run all 194 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, and assessment engine tests:
+### Pytest Test Suite (239 Tests)
+Run all 239 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, assessment engine, intent verifier, and unified orchestration tests:
 ```bash
 python -m pytest tests/ -v
 ```
 
 Test breakdown:
+- `tests/test_orchestrator.py` (20 tests): Multi-source signal aggregation, unified pipeline execution, enriched approvals, pre-execution revalidation, expiry handling, one-time token invalidation, self-approval prevention, agent security profiles, and REST API.
+- `tests/test_intent_verifier.py` (25 tests): Intent scope parsing, cryptographic anti-tamper hashes, tool authorization, recipient/resource boundaries, policy engine gating, risk engine deviation scoring, SQLite persistence, and REST endpoints.
 - `tests/test_security_assessment.py` (32 tests): Models, fixtures catalog, outcome evaluator, scenario runner, metrics calculator, assessment engine, SQLite persistence, and REST endpoints.
 - `tests/test_behavioral_profiler.py` (46 tests): Feature extraction, synthetic dataset generation, profile training & persistence, anomaly detection (normal, anomalous, cold-start), risk engine integration, DB storage, and REST API.
 - `tests/test_risk_engine.py` (18 tests): Contextual risk scoring, contributing factor breakdown, policy gating, and API tests.
@@ -510,5 +559,11 @@ python scripts/verify_phase3_1.py
 
 # Phase 3.2: Automated Defensive Security Assessment Verification
 python scripts/verify_phase3_2.py
+
+# Phase 3.3: Intent-to-Action Verification
+python scripts/verify_phase3_3.py
+
+# Phase 3.4: Unified Security Orchestration Verification
+python scripts/verify_phase3_4.py
 ```
 ```
