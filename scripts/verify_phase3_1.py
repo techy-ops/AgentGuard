@@ -140,6 +140,7 @@ def main() -> int:
             session_id="sess-verify",
             tool_name="search_emails",
             arguments={"query": "weekly report", "limit": 10},
+            timestamp="2026-11-25T14:00:00+00:00",
         )
         normal_result = detector.detect("detect-agent", normal_context, profile)
         ok1 = check("Normal call not CRITICAL", normal_result.severity != AnomalySeverity.CRITICAL,
