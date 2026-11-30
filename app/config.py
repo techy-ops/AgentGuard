@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     # [PHASE 3.2] Automated Defensive Security Assessment Engine Settings
     assessment_engine_enabled: bool = True
     assessment_max_steps_per_scenario: int = 10
+    assessment_max_scenarios_per_run: int = 50
     assessment_timeout_seconds: int = 30
     assessment_isolated_mode: bool = True
 
