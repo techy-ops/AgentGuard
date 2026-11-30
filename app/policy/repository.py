@@ -1420,6 +1420,246 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    # ------------------------------------------------------------------
+    # [PHASE 3.3] Authorized Scope Methods
+    # ------------------------------------------------------------------
+
+    def save_authorized_scope(self, scope: "AuthorizedScope") -> None:
+        """Insert or replace an authorized scope record."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO authorized_scopes (
+                    id, session_id, agent_id, prompt_hash,
+                    permitted_tools_json, permitted_actions_json,
+                    permitted_recipients_json, permitted_resources_json,
+                    intent_keywords_json, data_boundaries_json,
+                    created_at, expires_at, is_active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                scope.id,
+                scope.session_id,
+                scope.agent_id,
+                scope.prompt_hash,
+                json.dumps(scope.permitted_tools),
+                json.dumps([a.value if hasattr(a, "value") else a for a in scope.permitted_actions]),
+                json.dumps(scope.permitted_recipients),
+                json.dumps(scope.permitted_resources),
+                json.dumps(scope.intent_keywords),
+                json.dumps(scope.data_boundaries),
+                scope.created_at,
+                scope.expires_at,
+                1 if scope.is_active else 0,
+            ))
+            conn.commit()
+        logger.debug("Saved authorized scope %s for session=%s.", scope.id, scope.session_id)
+
+    def get_authorized_scope_by_session(self, session_id: str) -> "Optional[AuthorizedScope]":
+        """Return the most recent active scope for a session."""
+        from app.intent_verifier.models import AuthorizedScope, ScopeActionType
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM authorized_scopes WHERE session_id=? AND is_active=1 ORDER BY created_at DESC LIMIT 1",
+                (session_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return AuthorizedScope(
+                id=row["id"],
+                session_id=row["session_id"],
+                agent_id=row["agent_id"],
+                prompt_hash=row["prompt_hash"],
+                permitted_tools=json.loads(row["permitted_tools_json"] or "[]"),
+                permitted_actions=[ScopeActionType(a) for a in json.loads(row["permitted_actions_json"] or "[]")],
+                permitted_recipients=json.loads(row["permitted_recipients_json"] or "[]"),
+                permitted_resources=json.loads(row["permitted_resources_json"] or "[]"),
+                intent_keywords=json.loads(row["intent_keywords_json"] or "[]"),
+                data_boundaries=json.loads(row["data_boundaries_json"] or "{}"),
+                created_at=row["created_at"],
+                expires_at=row["expires_at"],
+                is_active=bool(row["is_active"]),
+            )
+
+    def get_authorized_scope_by_id(self, scope_id: str) -> "Optional[AuthorizedScope]":
+        """Return a scope by ID."""
+        from app.intent_verifier.models import AuthorizedScope, ScopeActionType
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM authorized_scopes WHERE id=?", (scope_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return AuthorizedScope(
+                id=row["id"],
+                session_id=row["session_id"],
+                agent_id=row["agent_id"],
+                prompt_hash=row["prompt_hash"],
+                permitted_tools=json.loads(row["permitted_tools_json"] or "[]"),
+                permitted_actions=[ScopeActionType(a) for a in json.loads(row["permitted_actions_json"] or "[]")],
+                permitted_recipients=json.loads(row["permitted_recipients_json"] or "[]"),
+                permitted_resources=json.loads(row["permitted_resources_json"] or "[]"),
+                intent_keywords=json.loads(row["intent_keywords_json"] or "[]"),
+                data_boundaries=json.loads(row["data_boundaries_json"] or "{}"),
+                created_at=row["created_at"],
+                expires_at=row["expires_at"],
+                is_active=bool(row["is_active"]),
+            )
+
+    def list_authorized_scopes(self, limit: int = 50) -> "List[Dict[str, Any]]":
+        """Return summary of recent authorized scopes."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, session_id, agent_id, prompt_hash, is_active, created_at FROM authorized_scopes ORDER BY created_at DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    def save_intent_verification_log(self, result: "IntentVerificationResult") -> None:
+        """Persist an intent verification result."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO intent_verification_logs (
+                    id, scope_id, agent_id, session_id, tool_name,
+                    arguments_json, decision, violation_type,
+                    confidence, reason, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                result.id,
+                result.scope_id,
+                result.agent_id,
+                result.session_id,
+                result.tool_name,
+                json.dumps(result.arguments),
+                result.decision.value,
+                result.violation_type.value if result.violation_type else None,
+                result.confidence,
+                result.reason,
+                result.verified_at,
+            ))
+            conn.commit()
+
+    def list_intent_verification_logs(self, limit: int = 100) -> "List[Dict[str, Any]]":
+        """Return recent intent verification logs."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM intent_verification_logs ORDER BY verified_at DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # [PHASE 3.4] Enriched Approval Methods
+    # ------------------------------------------------------------------
+
+    def save_enriched_approval(self, enriched: Dict[str, Any]) -> None:
+        """Insert or replace an enriched approval record."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO enriched_approvals (
+                    id, approval_id, risk_score, risk_level,
+                    risk_factors_json, intent_scope_id, intent_violation_type,
+                    behavioral_anomaly_score, red_team_findings_json,
+                    enriched_reason, one_time_auth_token, expires_at,
+                    revalidated_at, revalidation_result, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                enriched.get("id"),
+                enriched.get("approval_id"),
+                enriched.get("risk_score"),
+                enriched.get("risk_level"),
+                json.dumps(enriched.get("risk_factors", [])),
+                enriched.get("intent_scope_id"),
+                enriched.get("intent_violation_type"),
+                enriched.get("behavioral_anomaly_score"),
+                json.dumps(enriched.get("red_team_findings", [])),
+                enriched.get("enriched_reason"),
+                enriched.get("one_time_auth_token"),
+                enriched.get("expires_at"),
+                enriched.get("revalidated_at"),
+                enriched.get("revalidation_result"),
+                enriched.get("created_at", datetime.now(timezone.utc).isoformat()),
+            ))
+            conn.commit()
+
+    def get_enriched_approval(self, approval_id: str) -> "Optional[Dict[str, Any]]":
+        """Load enriched approval details by approval_id."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM enriched_approvals WHERE approval_id=?",
+                (approval_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["risk_factors"] = json.loads(d.pop("risk_factors_json") or "[]")
+            d["red_team_findings"] = json.loads(d.pop("red_team_findings_json") or "[]")
+            return d
+
+    def list_enriched_approvals(self, limit: int = 50) -> "List[Dict[str, Any]]":
+        """Return list of enriched approval records."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM enriched_approvals ORDER BY created_at DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                d["risk_factors"] = json.loads(d.pop("risk_factors_json") or "[]")
+                d["red_team_findings"] = json.loads(d.pop("red_team_findings_json") or "[]")
+                result.append(d)
+            return result
+
+    def save_revalidation_log(self, log: Dict[str, Any]) -> None:
+        """Persist a pre-execution revalidation result."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO revalidation_logs (
+                    id, approval_id, passed, risk_score,
+                    risk_level, decision, reason, revalidated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                log.get("id", f"reval-{uuid.uuid4().hex[:8]}"),
+                log["approval_id"],
+                1 if log.get("passed") else 0,
+                log.get("risk_score"),
+                log.get("risk_level"),
+                log.get("decision"),
+                log.get("reason"),
+                log.get("revalidated_at", datetime.now(timezone.utc).isoformat()),
+            ))
+            conn.commit()
+
+    def list_revalidation_logs(self, approval_id: Optional[str] = None, limit: int = 50) -> "List[Dict[str, Any]]":
+        """Return revalidation log entries."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            if approval_id:
+                cursor.execute(
+                    "SELECT * FROM revalidation_logs WHERE approval_id=? ORDER BY revalidated_at DESC LIMIT ?",
+                    (approval_id, limit)
+                )
+            else:
+                cursor.execute(
+                    "SELECT * FROM revalidation_logs ORDER BY revalidated_at DESC LIMIT ?",
+                    (limit,)
+                )
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -1434,6 +1674,10 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS contextual_risk_assessments")
             cursor.execute("DROP TABLE IF EXISTS behavioral_profiles")
             cursor.execute("DROP TABLE IF EXISTS security_assessment_reports")
+            cursor.execute("DROP TABLE IF EXISTS authorized_scopes")
+            cursor.execute("DROP TABLE IF EXISTS intent_verification_logs")
+            cursor.execute("DROP TABLE IF EXISTS enriched_approvals")
+            cursor.execute("DROP TABLE IF EXISTS revalidation_logs")
             conn.commit()
         self.init_db()
 
