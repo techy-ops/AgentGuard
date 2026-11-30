@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     assessment_timeout_seconds: int = 30
     assessment_isolated_mode: bool = True
 
+    # [PHASE 3.3] Intent-to-Action Verification Settings
+    intent_verification_enabled: bool = True
+    intent_strict_mode: bool = True               # Reject any tool or action not in user authorized scope
+    intent_allow_ambiguous: bool = False          # Ambiguous intent mandates REQUIRE_APPROVAL
+    intent_scope_cache_ttl_seconds: int = 3600    # Session scope persistence TTL
+    intent_deviation_risk_weight: int = 35        # Risk delta contributed to risk engine on scope deviation
+
     @property
     def is_mock_llm(self) -> bool:
         """Returns True if mock mode is forced or no OpenAI API key is configured."""
