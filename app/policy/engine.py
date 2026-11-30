@@ -107,7 +107,7 @@ class PolicyEngine(BasePolicy):
                         )
                         return InterceptionDecision(
                             status=InterceptionStatus.REQUIRE_APPROVAL,
-                            reason=f"Intent verification requires operator review: {ivr.reason}",
+                            reason=f"Intent-to-action requires confirmation: {ivr.reason}",
                         )
             except Exception as iv_exc:
                 logger.error("Intent verification check encountered error: %s", iv_exc)

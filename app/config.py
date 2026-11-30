@@ -67,9 +67,11 @@ class Settings(BaseSettings):
 
     # [PHASE 3.3] Intent-to-Action Verification Settings
     intent_verification_enabled: bool = True
-    intent_verification_strict_mode: bool = False
-    intent_block_on_no_scope: bool = False
-    intent_scope_expiry_seconds: int = 3600
+    intent_strict_mode: bool = True               # Reject any tool or action not in user authorized scope
+    intent_allow_ambiguous: bool = False          # Ambiguous intent mandates REQUIRE_APPROVAL
+    intent_scope_cache_ttl_seconds: int = 3600    # Session scope persistence TTL
+    intent_deviation_risk_weight: int = 35        # Risk delta contributed to risk engine on scope deviation
+    intent_verification_strict_mode: bool = True
 
     # [PHASE 3.4] Unified Security Orchestration Settings
     orchestration_enabled: bool = True

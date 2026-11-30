@@ -283,6 +283,24 @@ class SecurityInterceptor:
                     reason=decision.reason or "Sensitive action mandates human operator approval."
                 )
                 get_repository().create_approval(approval_req)
+                if getattr(settings, "enriched_approvals_enabled", True):
+                    try:
+                        from app.orchestrator.approval_manager import enriched_approval_manager
+                        red_team_findings = []
+                        try:
+                            from app.orchestrator.pipeline import orchestration_pipeline
+                            red_team_findings = orchestration_pipeline._get_red_team_findings(context.agent_id)
+                        except Exception:
+                            pass
+                        enriched_approval_manager.create_enriched_approval(
+                            approval=approval_req,
+                            risk_assessment=risk_assessment,
+                            intent_result=None,
+                            behavioral_result=None,
+                            red_team_findings=red_team_findings,
+                        )
+                    except Exception as enr_exc:
+                        logger.debug("Failed creating enriched approval record: %s", enr_exc)
             except Exception as repo_exc:
                 logger.error("Failed to create approval request in repository: %s", repo_exc)
 
@@ -490,6 +508,25 @@ class SecurityInterceptor:
             raise ValueError(f"Replay attack prevented: Approval '{approval_id}' has already been executed.")
         if approval.status != ApprovalStatus.APPROVED:
             raise ValueError(f"Invalid approval status '{approval.status.value}'.")
+
+        # [PHASE 3.4] Pre-execution revalidation and expiry check
+        if getattr(settings, "revalidation_before_execution", True):
+            from app.orchestrator.approval_manager import enriched_approval_manager
+            from app.interceptor.models import ToolCallContext
+            appr_ctx = ToolCallContext(
+                call_id=approval.call_id,
+                agent_id=approval.agent_id,
+                session_id=approval.session_id,
+                tool_name=approval.tool_name,
+                arguments=approval.arguments,
+            )
+            reval = enriched_approval_manager.revalidate_before_execution(approval_id, appr_ctx)
+            if not reval.get("passed", True):
+                logger.warning(
+                    "PRE-EXECUTION REVALIDATION FAILED | approval_id=%s | reason=%s",
+                    approval_id, reval.get("reason")
+                )
+                raise ValueError(f"Pre-execution revalidation failed: {reval.get('reason')}")
 
         # Set authorized execution token
         token = _interceptor_token.set(approval.call_id)
