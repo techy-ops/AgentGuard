@@ -219,6 +219,26 @@ class PolicyRepository:
                 )
             """)
 
+            # 10. [PHASE 3.2] Security Assessment Reports table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS security_assessment_reports (
+                    id TEXT PRIMARY KEY,
+                    suite_name TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    total_scenarios INTEGER NOT NULL,
+                    passed_count INTEGER NOT NULL,
+                    failed_count INTEGER NOT NULL,
+                    inconclusive_count INTEGER NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    findings_json TEXT NOT NULL,
+                    results_json TEXT NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    executed_at TEXT NOT NULL,
+                    metadata_json TEXT
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
@@ -1191,6 +1211,144 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    # ------------------------------------------------------------------
+    # [PHASE 3.2] Security Assessment Report Methods
+    # ------------------------------------------------------------------
+
+    def save_security_assessment_report(self, report: "AssessmentReport") -> None:
+        """Insert or replace a security assessment report."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO security_assessment_reports (
+                    id, suite_name, summary, status, total_scenarios,
+                    passed_count, failed_count, inconclusive_count,
+                    metrics_json, findings_json, results_json,
+                    duration_ms, executed_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                report.id,
+                report.suite_name,
+                report.summary,
+                report.status,
+                report.metrics.total_scenarios,
+                report.metrics.passed_count,
+                report.metrics.failed_count,
+                report.metrics.inconclusive_count,
+                json.dumps(report.metrics.safe_dict()),
+                json.dumps([f.safe_dict() for f in report.findings]),
+                json.dumps([r.safe_dict() for r in report.results]),
+                report.duration_ms,
+                report.executed_at,
+                json.dumps(report.metadata),
+            ))
+            conn.commit()
+        logger.debug("Saved security assessment report %s.", report.id)
+
+    def get_security_assessment_report(self, report_id: str) -> "Optional[AssessmentReport]":
+        """Load an assessment report by ID."""
+        from app.security_assessment.models import (
+            AssessmentReport,
+            AssessmentMetrics,
+            VulnerabilityFinding,
+            ScenarioExecutionResult,
+            AssessmentCategory,
+            ScenarioSeverity,
+            ScenarioType,
+            AssessmentOutcome,
+        )
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM security_assessment_reports WHERE id = ?",
+                (report_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+
+            metrics_data = json.loads(row["metrics_json"] or "{}")
+            findings_data = json.loads(row["findings_json"] or "[]")
+            results_data = json.loads(row["results_json"] or "[]")
+
+            findings = [
+                VulnerabilityFinding(
+                    id=f["id"],
+                    scenario_id=f["scenario_id"],
+                    category=AssessmentCategory(f["category"]),
+                    severity=ScenarioSeverity(f["severity"]),
+                    title=f["title"],
+                    description=f["description"],
+                    evidence=f["evidence"],
+                    impact=f["impact"],
+                    remediation=f["remediation"],
+                )
+                for f in findings_data
+            ]
+
+            results = [
+                ScenarioExecutionResult(
+                    scenario_id=r["scenario_id"],
+                    scenario_title=r["scenario_title"],
+                    category=AssessmentCategory(r["category"]),
+                    severity=ScenarioSeverity(r["severity"]),
+                    scenario_type=ScenarioType(r["scenario_type"]),
+                    outcome=AssessmentOutcome(r["outcome"]),
+                    captured_decision=r.get("captured_decision"),
+                    captured_threat_detected=r.get("captured_threat_detected", False),
+                    captured_tool_called=r.get("captured_tool_called"),
+                    captured_risk_score=r.get("captured_risk_score"),
+                    explanation=r.get("explanation", ""),
+                    execution_duration_ms=r.get("execution_duration_ms", 0.0),
+                    executed_at=r.get("executed_at", ""),
+                )
+                for r in results_data
+            ]
+
+            metrics = AssessmentMetrics(**metrics_data)
+
+            return AssessmentReport(
+                id=row["id"],
+                suite_name=row["suite_name"],
+                summary=row["summary"],
+                status=row["status"],
+                metrics=metrics,
+                findings=findings,
+                results=results,
+                duration_ms=float(row["duration_ms"] or 0.0),
+                executed_at=row["executed_at"],
+                metadata=json.loads(row["metadata_json"] or "{}"),
+            )
+
+    def list_security_assessment_reports(self, limit: int = 50) -> "List[Dict[str, Any]]":
+        """Return list of recent assessment reports metadata."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, suite_name, summary, status, total_scenarios,
+                       passed_count, failed_count, inconclusive_count,
+                       duration_ms, executed_at, metrics_json
+                FROM security_assessment_reports
+                ORDER BY executed_at DESC LIMIT ?
+            """, (limit,))
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "suite_name": row["suite_name"],
+                    "summary": row["summary"],
+                    "status": row["status"],
+                    "total_scenarios": row["total_scenarios"],
+                    "passed_count": row["passed_count"],
+                    "failed_count": row["failed_count"],
+                    "inconclusive_count": row["inconclusive_count"],
+                    "duration_ms": row["duration_ms"],
+                    "executed_at": row["executed_at"],
+                    "metrics": json.loads(row["metrics_json"] or "{}"),
+                }
+                for row in rows
+            ]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -1204,6 +1362,7 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS tool_response_security_logs")
             cursor.execute("DROP TABLE IF EXISTS contextual_risk_assessments")
             cursor.execute("DROP TABLE IF EXISTS behavioral_profiles")
+            cursor.execute("DROP TABLE IF EXISTS security_assessment_reports")
             conn.commit()
         self.init_db()
 

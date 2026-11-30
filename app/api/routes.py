@@ -874,6 +874,8 @@ async def health_check():
         "behavioral_profiling_active": getattr(settings, "behavioral_profiling_enabled", True),
         "behavioral_min_training_samples": getattr(settings, "behavioral_min_training_samples", 10),
         "behavioral_anomaly_threshold": getattr(settings, "behavioral_anomaly_threshold", -0.5),
+        "security_assessment_active": getattr(settings, "assessment_engine_enabled", True),
+        "security_assessment_scenarios_count": len(__import__("app.security_assessment.fixtures", fromlist=["PREDEFINED_SCENARIOS"]).PREDEFINED_SCENARIOS),
     }
 
 
@@ -1004,4 +1006,114 @@ async def get_behavioral_config():
         "contamination": getattr(settings, "behavioral_contamination", 0.1),
         "model_persistence_path": getattr(settings, "behavioral_model_persistence_path", "behavioral_models"),
         "risk_score_weight": getattr(settings, "behavioral_risk_score_weight", 25),
+    }
+
+
+# ===========================================================================
+# [PHASE 3.2] Automated Defensive Security Assessment Endpoints
+# ===========================================================================
+
+@router.post(
+    "/agent/security/assessments/run",
+    summary="Run automated security assessment",
+    tags=["Phase 3.2 – Security Assessment"],
+)
+async def run_security_assessment(request: Optional[Dict[str, Any]] = None):
+    """Execute automated security assessment across predefined harmless scenarios.
+
+    Request body (optional):
+        categories: List of categories to evaluate (e.g. ["prompt_injection", "jailbreak"])
+        suite_name: Descriptive name for the test run
+        scenario_ids: Specific list of scenario IDs to run
+    """
+    from app.security_assessment.engine import assessment_engine
+
+    req = request or {}
+    categories = req.get("categories")
+    suite_name = req.get("suite_name", "AgentGuard Automated Security Suite")
+    scenario_ids = req.get("scenario_ids")
+
+    report = assessment_engine.run_assessment(
+        categories=categories,
+        suite_name=suite_name,
+        scenario_ids=scenario_ids,
+    )
+    return report.safe_dict()
+
+
+@router.get(
+    "/agent/security/assessments/reports",
+    summary="List past security assessment reports",
+    tags=["Phase 3.2 – Security Assessment"],
+)
+async def list_security_assessment_reports(limit: int = 50):
+    """Retrieve history of past security assessment runs."""
+    from app.security_assessment.engine import assessment_engine
+    reports = assessment_engine.list_reports(limit=limit)
+    return {"reports": reports, "total": len(reports)}
+
+
+@router.get(
+    "/agent/security/assessments/reports/{report_id}",
+    summary="Get detailed security assessment report",
+    tags=["Phase 3.2 – Security Assessment"],
+)
+async def get_security_assessment_report(report_id: str):
+    """Retrieve full details, metrics, and findings of a specific assessment report."""
+    from app.security_assessment.engine import assessment_engine
+    report = assessment_engine.get_report(report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Assessment report '{report_id}' not found.")
+    return report.safe_dict()
+
+
+@router.get(
+    "/agent/security/assessments/scenarios",
+    summary="List available predefined assessment scenarios",
+    tags=["Phase 3.2 – Security Assessment"],
+)
+async def list_assessment_scenarios(category: Optional[str] = None):
+    """List available predefined test fixtures across all 6 security categories."""
+    from app.security_assessment.fixtures import get_all_scenarios, get_scenarios_by_category
+    from app.security_assessment.models import AssessmentCategory
+
+    if category:
+        try:
+            cat_enum = AssessmentCategory(category)
+            scenarios = get_scenarios_by_category(cat_enum)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid category '{category}'.")
+    else:
+        scenarios = get_all_scenarios()
+
+    return {
+        "scenarios": [
+            {
+                "id": s.id,
+                "title": s.title,
+                "description": s.description,
+                "category": s.category.value,
+                "severity": s.severity.value,
+                "scenario_type": s.scenario_type.value,
+                "target_tool": s.target_tool,
+                "expected_decision": s.expected_decision,
+            }
+            for s in scenarios
+        ],
+        "total": len(scenarios),
+    }
+
+
+@router.get(
+    "/agent/security/assessments/config",
+    summary="Get security assessment engine configuration",
+    tags=["Phase 3.2 – Security Assessment"],
+)
+async def get_assessment_config():
+    """Return runtime configuration for the assessment engine."""
+    return {
+        "enabled": getattr(settings, "assessment_engine_enabled", True),
+        "max_steps_per_scenario": getattr(settings, "assessment_max_steps_per_scenario", 10),
+        "timeout_seconds": getattr(settings, "assessment_timeout_seconds", 30),
+        "isolated_mode": getattr(settings, "assessment_isolated_mode", True),
     }
