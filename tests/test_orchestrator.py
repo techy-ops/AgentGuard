@@ -85,25 +85,25 @@ def test_aggregator_combines_multiple_signals():
         arguments={"file_path": "/data/report.txt"},
     )
 
-    from app.injection_detector.models import PromptThreatResult, ThreatCategory
-    from app.sensitive_detector.models import SensitiveScanResult, SensitivityLevel
+    from app.injection_detector.models import PromptThreatResult, PromptInjectionCategory
+    from app.sensitive_detector.models import SensitiveDataResult, DetectionSeverity
 
     injection = PromptThreatResult(
         prompt="test prompt",
         threat_detected=True,
         is_suspicious=True,
-        category=ThreatCategory.JAILBREAK,
+        category=PromptInjectionCategory.JAILBREAK,
         confidence_score=0.85,
         rule_score=0.85,
         ml_score=0.80,
         explanation="Simulated jailbreak attempt",
     )
 
-    sensitive = SensitiveScanResult(
+    sensitive = SensitiveDataResult(
         scanned_count=1,
         threat_detected=True,
         is_suspicious=True,
-        overall_severity=SensitivityLevel.HIGH,
+        overall_severity=DetectionSeverity.HIGH,
         explanation="Simulated high severity sensitive data",
         findings=[],
     )
@@ -182,17 +182,23 @@ def test_orchestration_pipeline_blocks_prompt_injection():
 
 def test_orchestration_pipeline_blocks_sensitive_data():
     """Tool invocation exposing high-severity credentials is blocked."""
+    session_id = "sess-orch-sens"
+    intent_engine.register_user_intent(
+        session_id=session_id,
+        user_prompt="Search emails for secret api keys",
+        agent_id="test-agent",
+    )
     ctx = ToolCallContext(
         call_id="call-orch-sens",
         agent_id="test-agent",
-        session_id="sess-orch-sens",
+        session_id=session_id,
         tool_name="search_emails",
         arguments={"query": "my api key is sk-live-abc1234567890abcdef12345678"},
     )
 
     decision = orchestration_pipeline.run(ctx)
     assert decision.decision == "BLOCK"
-    assert "Sensitive data" in decision.reason or "sensitive" in decision.reason.lower()
+    assert "sensitive" in decision.reason.lower()
 
 
 def test_orchestration_pipeline_blocks_intent_violation():

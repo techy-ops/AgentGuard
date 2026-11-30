@@ -120,6 +120,8 @@ class OrchestrationDecision(BaseModel):
 class AgentSecurityProfile(BaseModel):
     """Unified agent security profile combining behavioral DNA and red-team findings."""
 
+    model_config = {"protected_namespaces": ()}
+
     agent_id: str = Field(...)
     sample_count: int = Field(default=0)
     last_trained_at: Optional[str] = Field(default=None)

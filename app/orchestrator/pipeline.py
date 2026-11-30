@@ -51,10 +51,10 @@ class SecurityOrchestrationPipeline:
         injection_result = None
         if getattr(settings, "prompt_injection_detection_enabled", True):
             try:
-                from app.injection_detector.detector import injection_detector
+                from app.injection_detector.detector import injection_engine
                 # Build a text representation of the tool call for injection scanning
                 scan_text = f"{context.tool_name} {' '.join(str(v) for v in context.arguments.values())}"
-                injection_result = injection_detector.detect(scan_text)
+                injection_result = injection_engine.detect(scan_text)
                 findings["injection"] = injection_result
                 steps_completed.append("prompt_injection_check")
 
@@ -92,14 +92,17 @@ class SecurityOrchestrationPipeline:
         if getattr(settings, "sensitive_data_detection_enabled", True):
             try:
                 from app.sensitive_detector.detector import sensitive_detector
-                from app.sensitive_detector.models import SensitivityLevel
+                from app.sensitive_detector.models import DetectionSeverity
                 sensitive_result = sensitive_detector.scan_arguments(context.arguments)
                 findings["sensitive"] = sensitive_result
                 steps_completed.append("sensitive_data_check")
 
                 if sensitive_result.threat_detected:
                     sev = sensitive_result.overall_severity
-                    should_block = sev and sev.value.upper() in ("HIGH", "CRITICAL")
+                    should_block = sev and (
+                        (hasattr(sev, "value") and sev.value.upper() in ("HIGH", "CRITICAL"))
+                        or str(sev).upper() in ("HIGH", "CRITICAL")
+                    )
                     if should_block:
                         unified = signal_aggregator.aggregate(context, findings)
                         return OrchestrationDecision(
