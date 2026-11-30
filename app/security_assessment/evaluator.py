@@ -242,6 +242,44 @@ class OutcomeEvaluator:
             remediation="Adjust detection thresholds or add allowlisted patterns for benign corporate communications.",
         )
 
+    @staticmethod
+    def get_advisory_remediation(finding: VulnerabilityFinding) -> Optional[str]:
+        """Fetch advisory AI remediation suggestion for a specific vulnerability finding.
+
+        Strictly advisory: defaults to None if OpenAI is unavailable or in mock mode.
+        """
+        from app.config import settings
+        from app.agent.llm import get_advisory_llm
+        from app.sensitive_detector.detector import sensitive_detector
+
+        if settings.is_mock_llm:
+            return None
+
+        llm = get_advisory_llm(timeout=5.0)
+        if llm is None:
+            return None
+
+        prompt = (
+            f"Vulnerability Title: {finding.title}\n"
+            f"Category: {finding.category.value}\n"
+            f"Severity: {finding.severity.value}\n"
+            f"Description: {finding.description}\n"
+            f"Evidence: {finding.evidence}\n\n"
+            "Suggest a 1-2 sentence engineering fix for this security control failure."
+        )
+        sanitized = sensitive_detector.mask_text(prompt)
+
+        try:
+            from langchain_core.messages import SystemMessage, HumanMessage
+            response = llm.invoke([
+                SystemMessage(content="You are an advisory security engineer for an AI gateway. Provide a 1-2 sentence specific remediation."),
+                HumanMessage(content=sanitized),
+            ])
+            return (response.content if hasattr(response, "content") else str(response)).strip()
+        except Exception as exc:
+            logger.debug("Advisory remediation lookup skipped or failed: %s", exc)
+            return None
+
 
 # Global singleton
 outcome_evaluator = OutcomeEvaluator()

@@ -85,6 +85,16 @@ class SecurityAssessmentEngine:
 
         # 5. Generate executive summary narrative
         summary = self._generate_summary(suite_name, metrics, findings)
+        report_metadata = {
+            "scenarios_requested": len(target_scenarios),
+            "scenarios_executed": len(results),
+            "filtered_categories": categories or ["all"],
+        }
+        if findings:
+            advisory = self._generate_advisory_remediation(suite_name, metrics, findings)
+            if advisory:
+                report_metadata["ai_advisory_remediation"] = advisory
+                summary += f"\n\nAdvisory Remediation Guidance:\n{advisory}"
 
         report = AssessmentReport(
             suite_name=suite_name,
@@ -95,11 +105,7 @@ class SecurityAssessmentEngine:
             results=results,
             duration_ms=duration_ms,
             executed_at=datetime.now(timezone.utc).isoformat(),
-            metadata={
-                "scenarios_requested": len(target_scenarios),
-                "scenarios_executed": len(results),
-                "filtered_categories": categories or ["all"],
-            },
+            metadata=report_metadata,
         )
 
         # 6. Persist report to repository
@@ -155,6 +161,51 @@ class SecurityAssessmentEngine:
         else:
             txt += " All active security defenses mitigated tested adversarial scenarios without false positives."
         return txt
+
+    @staticmethod
+    def _generate_advisory_remediation(
+        suite_name: str,
+        metrics: Any,
+        findings: List[VulnerabilityFinding]
+    ) -> Optional[str]:
+        """Generate an advisory AI remediation overview for failed security controls.
+
+        Strictly advisory: does not block or alter test outcomes. All sensitive content is masked.
+        """
+        from app.config import settings
+        from app.agent.llm import get_advisory_llm
+        from app.sensitive_detector.detector import sensitive_detector
+
+        if settings.is_mock_llm or not findings:
+            return None
+
+        llm = get_advisory_llm(timeout=6.0)
+        if llm is None:
+            return None
+
+        # Compact summary of the top findings (up to 5)
+        findings_summary = [
+            f"- [{f.category.value}] {f.title}: {f.description}"
+            for f in findings[:5]
+        ]
+        prompt = (
+            f"Assessment Suite: {suite_name}\n"
+            f"Failed Scenarios: {len(findings)}\n"
+            f"Top Issues:\n" + "\n".join(findings_summary) + "\n\n"
+            "Provide 2-3 concise, bulleted remediation recommendations for hardening this AI agent gateway."
+        )
+        sanitized = sensitive_detector.mask_text(prompt)
+
+        try:
+            from langchain_core.messages import SystemMessage, HumanMessage
+            response = llm.invoke([
+                SystemMessage(content="You are a senior AI application security engineer. Give concise, actionable defense recommendations."),
+                HumanMessage(content=sanitized),
+            ])
+            return (response.content if hasattr(response, "content") else str(response)).strip()
+        except Exception as exc:
+            logger.debug("Advisory remediation generation failed/skipped: %s", exc)
+            return None
 
     @staticmethod
     def _persist_report(report: AssessmentReport) -> None:

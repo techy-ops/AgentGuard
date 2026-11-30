@@ -22,6 +22,7 @@ class Settings(BaseSettings):
 
     # LLM Settings
     openai_api_key: Optional[str] = None
+    openai_model: Optional[str] = None
     agent_model: str = "gpt-4o-mini"
     agent_temperature: float = 0.0
     mock_llm_mode: bool = False
@@ -79,6 +80,15 @@ class Settings(BaseSettings):
     approval_expiry_seconds: int = 300
     revalidation_before_execution: bool = True
     orchestration_fail_closed: bool = True
+
+    @property
+    def effective_model(self) -> str:
+        """Returns the active model name, preferring OPENAI_MODEL if configured."""
+        if self.openai_model and self.openai_model.strip():
+            return self.openai_model.strip()
+        if self.agent_model and self.agent_model.strip():
+            return self.agent_model.strip()
+        return "gpt-4o-mini"
 
     @property
     def is_mock_llm(self) -> bool:
