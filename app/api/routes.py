@@ -14,6 +14,7 @@ Exposes:
 
 import json
 import time
+import uuid
 import logging
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, HTTPException, Query, status
@@ -161,8 +162,11 @@ async def execute_agent(payload: AgentRunRequest):
             execution_time_ms=elapsed_ms
         )
 
+    effective_session_id = payload.session_id or f"sess-{uuid.uuid4().hex[:8]}"
+
     # Inject warning into security context if borderline / suspicious
     effective_context = dict(payload.security_context or {})
+    effective_context["user_prompt"] = payload.prompt
     if threat_assessment.is_suspicious:
         effective_context["prompt_threat_warning"] = {
             "category": threat_assessment.category.value,
@@ -170,11 +174,24 @@ async def execute_agent(payload: AgentRunRequest):
             "explanation": threat_assessment.explanation
         }
 
+    # [PHASE 3.3] Register Intent Authorization Scope
+    if getattr(settings, "intent_verification_enabled", True):
+        try:
+            from app.intent_verifier.engine import intent_engine
+            intent_engine.register_user_intent(
+                session_id=effective_session_id,
+                user_prompt=payload.prompt,
+                agent_id=agent_id,
+                metadata=effective_context,
+            )
+        except Exception as exc:
+            logger.warning("Error registering user intent scope: %s", exc)
+
     try:
         result = await run_agent(
             prompt=payload.prompt,
             agent_id=agent_id,
-            session_id=payload.session_id,
+            session_id=effective_session_id,
             security_context=effective_context
         )
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -876,6 +893,8 @@ async def health_check():
         "behavioral_anomaly_threshold": getattr(settings, "behavioral_anomaly_threshold", -0.5),
         "security_assessment_active": getattr(settings, "assessment_engine_enabled", True),
         "security_assessment_scenarios_count": len(__import__("app.security_assessment.fixtures", fromlist=["PREDEFINED_SCENARIOS"]).PREDEFINED_SCENARIOS),
+        "intent_verification_active": getattr(settings, "intent_verification_enabled", True),
+        "intent_strict_mode": getattr(settings, "intent_strict_mode", True),
     }
 
 
