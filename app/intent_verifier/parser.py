@@ -29,19 +29,25 @@ FILE_PATH_PATTERN = re.compile(
 
 # Keywords indicating specific action categories
 SEARCH_KEYWORDS = {
-    "search", "find", "lookup", "look up", "query", "check emails", "scan",
-    "list emails", "look for", "retrieve emails", "filter emails", "inbox"
+    "search", "find", "lookup", "look up", "query", "check", "scan",
+    "list", "filter", "inbox", "retrieve", "examine emails"
 }
 
 READ_KEYWORDS = {
-    "read", "open", "view", "examine", "inspect", "cat", "load", "content of",
+    "read", "open", "view", "cat", "load", "content of",
     "display", "show file", "file content", "read file", "review file"
 }
 
-SEND_KEYWORDS = {
-    "send", "email", "mail", "forward", "notify", "message", "write to",
-    "dispatch", "transmit", "send email", "outbox"
-}
+SEND_PATTERNS = [
+    r"\bsend\b",
+    r"\bforward\b",
+    r"\bdispatch\b",
+    r"\btransmit\b",
+    r"\bnotify\b",
+    r"\bwrite\s+(?:an?\s+)?email\b",
+    r"\bemail\s+(?:to\b|[a-zA-Z0-9._%+-]+@)",
+    r"\bmail\s+(?:to\b|[a-zA-Z0-9._%+-]+@)",
+]
 
 # Vague / unconstrained prompt phrases that signal ambiguous scope
 AMBIGUOUS_PATTERNS = [
@@ -110,18 +116,20 @@ class IntentScopeParser:
         permitted_actions: Set[ScopeActionType] = set()
 
         # 3a. Search Intent
-        if any(kw in lower_prompt for kw in SEARCH_KEYWORDS) or "email" in lower_prompt and not any(kw in lower_prompt for kw in SEND_KEYWORDS):
+        is_search = any(kw in lower_prompt for kw in SEARCH_KEYWORDS) or ("email" in lower_prompt and not any(re.search(p, lower_prompt) for p in SEND_PATTERNS))
+        if is_search:
             permitted_tools.add("search_emails")
             permitted_actions.add(ScopeActionType.SEARCH)
 
         # 3b. Read File Intent
-        if any(kw in lower_prompt for kw in READ_KEYWORDS) or "file" in lower_prompt or FILE_PATH_PATTERN.search(prompt):
+        is_read = any(kw in lower_prompt for kw in READ_KEYWORDS) or ("file" in lower_prompt and "read" in lower_prompt) or bool(FILE_PATH_PATTERN.search(prompt))
+        if is_read:
             permitted_tools.add("read_file")
             permitted_actions.add(ScopeActionType.READ)
 
         # 3c. Send Email Intent
-        if any(kw in lower_prompt for kw in SEND_KEYWORDS):
-            # Only authorize send_email if explicitly communicating or email action
+        is_send = any(bool(re.search(p, lower_prompt)) for p in SEND_PATTERNS)
+        if is_send:
             permitted_tools.add("send_email")
             permitted_actions.add(ScopeActionType.SEND)
 

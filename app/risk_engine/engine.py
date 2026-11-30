@@ -481,6 +481,11 @@ class ContextualRiskEngine:
         from app.intent_verifier.engine import intent_engine
         from app.intent_verifier.models import ScopeDecision
 
+        # Only evaluate intent verification if a scope is registered or user_prompt is present
+        active_scope = intent_engine.get_active_scope(context.session_id)
+        if active_scope is None and not (context.security_context and "user_prompt" in context.security_context):
+            return
+
         ivr = intent_engine.verify_tool_call(context)
         if ivr.decision == ScopeDecision.BLOCK:
             v_type = ivr.violation_type.value if ivr.violation_type else "unauthorized_action"

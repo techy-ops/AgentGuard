@@ -100,6 +100,15 @@ class IntentVerificationEngine:
         Logs decision to audit repository and returns structured result.
         """
         scope = self.get_active_scope(context.session_id)
+        if scope is None and context.security_context and "user_prompt" in context.security_context:
+            prompt = context.security_context["user_prompt"]
+            scope = self.register_user_intent(
+                session_id=context.session_id,
+                user_prompt=prompt,
+                agent_id=context.agent_id,
+                metadata=context.security_context,
+            )
+
         result = intent_verifier.verify_action(context=context, scope=scope)
 
         # Record audit log in repository

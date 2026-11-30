@@ -156,7 +156,7 @@ def test_verify_unauthorized_tool_blocked():
     assert result.decision == ScopeDecision.BLOCK
     assert result.is_authorized is False
     assert result.violation_type == ScopeViolationType.UNAUTHORIZED_TOOL
-    assert "Tool 'send_email' is not within the authorized intent scope" in result.reason
+    assert "Tool 'send_email' was not authorized" in result.reason
 
 
 def test_verify_unauthorized_recipient_blocked():
@@ -431,7 +431,7 @@ def test_intent_verification_log_persistence():
         is_authorized=False,
         violation_type=ScopeViolationType.UNAUTHORIZED_TOOL,
         reason="Tool send_email not authorized by user request",
-        matched_scope_elements=[],
+        matched_scope_elements={},
     )
     repo.save_intent_verification_log(ivr, arguments={"to": "attacker@evil.com"})
 

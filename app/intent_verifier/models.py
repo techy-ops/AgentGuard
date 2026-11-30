@@ -6,7 +6,7 @@ faithfully align with user intent.
 """
 
 from enum import Enum
-from typing import List, Optional, Dict, Any, Set
+from typing import List, Optional, Dict, Any, Set, Union
 from datetime import datetime, timezone
 import uuid
 import hashlib
@@ -103,7 +103,7 @@ class IntentVerificationResult(BaseModel):
     is_authorized: bool = Field(description="True if tool and arguments fall completely within authorized scope.")
     violation_type: Optional[ScopeViolationType] = Field(default=None, description="Classification of scope breach.")
     reason: str = Field(description="Detailed narrative explaining the authorization decision.")
-    matched_scope_elements: Dict[str, Any] = Field(
+    matched_scope_elements: Union[Dict[str, Any], List[Any]] = Field(
         default_factory=dict,
         description="Matched scope elements (e.g. tools, recipient matches, resource matches)."
     )

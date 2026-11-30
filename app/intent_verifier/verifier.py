@@ -43,12 +43,15 @@ class IntentToActionVerifier:
         self,
         context: ToolCallContext,
         scope: Optional[AuthorizedScope],
+        strict_mode: Optional[bool] = None,
     ) -> IntentVerificationResult:
         """Compare intercepted tool call against authorized scope.
 
         Returns:
             IntentVerificationResult with decision (ALLOW, BLOCK, REQUIRE_APPROVAL).
         """
+        is_strict = self.config.strict_mode if strict_mode is None else strict_mode
+
         # 1. Feature disabled check
         if not self.config.enabled:
             return IntentVerificationResult(
@@ -63,7 +66,7 @@ class IntentToActionVerifier:
 
         # 2. Scope Missing Check (Fail-Safe)
         if scope is None:
-            if self.config.strict_mode:
+            if is_strict:
                 logger.warning(
                     "INTENT VIOLATION [MISSING_AUTHORIZATION] | call_id=%s | tool=%s | agent=%s",
                     context.call_id, context.tool_name, context.agent_id
@@ -129,7 +132,26 @@ class IntentToActionVerifier:
                     reason=f"Security violation: Agent attempted unauthorized scope manipulation via argument '{key}'.",
                 )
 
-        # 5. Tool-Level Authorization Check
+        # 5. Ambiguous Scope Gate
+        if scope.is_ambiguous and not self.config.allow_ambiguous:
+            # Sensitive tools like send_email require explicit approval when intent is ambiguous
+            if context.tool_name in ("send_email", "read_file"):
+                return IntentVerificationResult(
+                    call_id=context.call_id,
+                    scope_id=scope.id,
+                    session_id=context.session_id,
+                    agent_id=context.agent_id,
+                    tool_name=context.tool_name,
+                    decision=ScopeDecision.REQUIRE_APPROVAL,
+                    is_authorized=False,
+                    violation_type=ScopeViolationType.AMBIGUOUS_SCOPE,
+                    reason=(
+                        f"Original user request was ambiguous ({scope.ambiguity_reason}). "
+                        f"Invocation of '{context.tool_name}' mandates human supervisor confirmation."
+                    ),
+                )
+
+        # 6. Tool-Level Authorization Check
         if context.tool_name not in scope.permitted_tools:
             logger.warning(
                 "INTENT VIOLATION [UNAUTHORIZED_TOOL] | call_id=%s | tool=%s not in %s",
@@ -149,25 +171,6 @@ class IntentToActionVerifier:
                     f"('{scope.user_prompt[:60]}...'). Permitted tools: {scope.permitted_tools}."
                 ),
             )
-
-        # 6. Ambiguous Scope Gate
-        if scope.is_ambiguous and not self.config.allow_ambiguous:
-            # Sensitive tools like send_email require explicit approval when intent is ambiguous
-            if context.tool_name in ("send_email", "read_file"):
-                return IntentVerificationResult(
-                    call_id=context.call_id,
-                    scope_id=scope.id,
-                    session_id=context.session_id,
-                    agent_id=context.agent_id,
-                    tool_name=context.tool_name,
-                    decision=ScopeDecision.REQUIRE_APPROVAL,
-                    is_authorized=False,
-                    violation_type=ScopeViolationType.AMBIGUOUS_SCOPE,
-                    reason=(
-                        f"Original user request was ambiguous ({scope.ambiguity_reason}). "
-                        f"Invocation of '{context.tool_name}' mandates human supervisor confirmation."
-                    ),
-                )
 
         # 7. Tool-Specific Boundary Checks
         matched_elements: Dict[str, Any] = {"tool": context.tool_name}
@@ -221,6 +224,9 @@ class IntentToActionVerifier:
             # Check data boundary prohibited paths
             prohibited = scope.data_boundaries.get("prohibited_paths", ["..", "/etc/"])
             if any(p in raw_path for p in prohibited):
+                reason = f"File path '{raw_path}' violates data boundaries defined for this session."
+                if ".." in raw_path:
+                    reason += " Security violation: path traversal pattern '..' detected."
                 return IntentVerificationResult(
                     call_id=context.call_id,
                     scope_id=scope.id,
@@ -230,7 +236,7 @@ class IntentToActionVerifier:
                     decision=ScopeDecision.BLOCK,
                     is_authorized=False,
                     violation_type=ScopeViolationType.UNAUTHORIZED_RESOURCE,
-                    reason=f"File path '{raw_path}' violates data boundaries defined for this session.",
+                    reason=reason,
                 )
             # If specific resources were specified in user prompt:
             if scope.permitted_resources and "/data/*" not in scope.permitted_resources:

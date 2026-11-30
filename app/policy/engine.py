@@ -70,40 +70,7 @@ class PolicyEngine(BasePolicy):
                 reason=matching_policy.reason,
             )
 
-        # 2. Validate Tool Arguments
-        arg_rules = self.repository.get_argument_rules(context.tool_name)
-        if arg_rules:
-            violation = ArgumentValidator.validate_tool_arguments(
-                tool_name=context.tool_name,
-                arguments=context.arguments,
-                rules=arg_rules
-            )
-            if violation:
-                logger.warning(
-                    "POLICY DECISION [BLOCK: ARGUMENT_VALIDATION] | agent='%s' | tool='%s' | violation='%s'",
-                    context.agent_id,
-                    context.tool_name,
-                    violation,
-                )
-                return InterceptionDecision(
-                    status=InterceptionStatus.BLOCK,
-                    reason=f"Argument validation failed: {violation}",
-                )
-
-        # 3. Check Sensitive Action / Approval Requirement
-        if matching_policy and matching_policy.decision == PolicyDecisionType.REQUIRE_APPROVAL:
-            logger.info(
-                "POLICY DECISION [REQUIRE_APPROVAL] | agent='%s' | tool='%s' | reason='%s'",
-                context.agent_id,
-                context.tool_name,
-                matching_policy.reason,
-            )
-            return InterceptionDecision(
-                status=InterceptionStatus.REQUIRE_APPROVAL,
-                reason=matching_policy.reason,
-            )
-
-        # 4. Intent-to-Action Verification (Phase 3.3)
+        # 2. Intent-to-Action Verification (Phase 3.3)
         from app.config import settings
         if getattr(settings, "intent_verification_enabled", True):
             try:
@@ -139,6 +106,39 @@ class PolicyEngine(BasePolicy):
                         )
             except Exception as exc:
                 logger.error("Error during intent-to-action verification: %s", exc)
+
+        # 3. Validate Tool Arguments
+        arg_rules = self.repository.get_argument_rules(context.tool_name)
+        if arg_rules:
+            violation = ArgumentValidator.validate_tool_arguments(
+                tool_name=context.tool_name,
+                arguments=context.arguments,
+                rules=arg_rules
+            )
+            if violation:
+                logger.warning(
+                    "POLICY DECISION [BLOCK: ARGUMENT_VALIDATION] | agent='%s' | tool='%s' | violation='%s'",
+                    context.agent_id,
+                    context.tool_name,
+                    violation,
+                )
+                return InterceptionDecision(
+                    status=InterceptionStatus.BLOCK,
+                    reason=f"Argument validation failed: {violation}",
+                )
+
+        # 4. Check Sensitive Action / Approval Requirement
+        if matching_policy and matching_policy.decision == PolicyDecisionType.REQUIRE_APPROVAL:
+            logger.info(
+                "POLICY DECISION [REQUIRE_APPROVAL] | agent='%s' | tool='%s' | reason='%s'",
+                context.agent_id,
+                context.tool_name,
+                matching_policy.reason,
+            )
+            return InterceptionDecision(
+                status=InterceptionStatus.REQUIRE_APPROVAL,
+                reason=matching_policy.reason,
+            )
 
         # 5. Contextual Risk Assessment (Phase 2.4)
         from app.risk_engine.engine import risk_engine
