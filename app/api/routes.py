@@ -14,6 +14,7 @@ Exposes:
 
 import json
 import time
+import uuid
 import logging
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, HTTPException, Query, status
@@ -161,8 +162,11 @@ async def execute_agent(payload: AgentRunRequest):
             execution_time_ms=elapsed_ms
         )
 
+    effective_session_id = payload.session_id or f"sess-{uuid.uuid4().hex[:8]}"
+
     # Inject warning into security context if borderline / suspicious
     effective_context = dict(payload.security_context or {})
+    effective_context["user_prompt"] = payload.prompt
     if threat_assessment.is_suspicious:
         effective_context["prompt_threat_warning"] = {
             "category": threat_assessment.category.value,
@@ -170,11 +174,24 @@ async def execute_agent(payload: AgentRunRequest):
             "explanation": threat_assessment.explanation
         }
 
+    # [PHASE 3.3] Register Intent Authorization Scope
+    if getattr(settings, "intent_verification_enabled", True):
+        try:
+            from app.intent_verifier.engine import intent_engine
+            intent_engine.register_user_intent(
+                session_id=effective_session_id,
+                user_prompt=payload.prompt,
+                agent_id=agent_id,
+                metadata=effective_context,
+            )
+        except Exception as exc:
+            logger.warning("Error registering user intent scope: %s", exc)
+
     try:
         result = await run_agent(
             prompt=payload.prompt,
             agent_id=agent_id,
-            session_id=payload.session_id,
+            session_id=effective_session_id,
             security_context=effective_context
         )
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -876,6 +893,8 @@ async def health_check():
         "behavioral_anomaly_threshold": getattr(settings, "behavioral_anomaly_threshold", -0.5),
         "security_assessment_active": getattr(settings, "assessment_engine_enabled", True),
         "security_assessment_scenarios_count": len(__import__("app.security_assessment.fixtures", fromlist=["PREDEFINED_SCENARIOS"]).PREDEFINED_SCENARIOS),
+        "intent_verification_active": getattr(settings, "intent_verification_enabled", True),
+        "intent_strict_mode": getattr(settings, "intent_strict_mode", True),
     }
 
 
@@ -1116,4 +1135,110 @@ async def get_assessment_config():
         "max_steps_per_scenario": getattr(settings, "assessment_max_steps_per_scenario", 10),
         "timeout_seconds": getattr(settings, "assessment_timeout_seconds", 30),
         "isolated_mode": getattr(settings, "assessment_isolated_mode", True),
+    }
+
+
+# ===========================================================================
+# [PHASE 3.3] Intent-to-Action Verification Endpoints
+# ===========================================================================
+
+class IntentVerificationApiRequest(BaseModel):
+    """Payload for on-demand intent-to-action evaluation."""
+    user_prompt: Optional[str] = Field(None, description="Original user prompt to parse scope from if not already established")
+    session_id: Optional[str] = Field(None, description="Session correlation identifier")
+    agent_id: Optional[str] = Field("agentguard-agent", description="Calling agent identity")
+    tool_name: str = Field(..., description="Target tool name being invoked")
+    arguments: Dict[str, Any] = Field(default_factory=dict, description="Tool invocation parameters")
+    security_context: Optional[Dict[str, Any]] = Field(default=None, description="Optional security and execution context")
+
+
+@router.post(
+    "/agent/security/verify-intent",
+    summary="Evaluate tool call against authorized intent scope",
+    tags=["Phase 3.3 – Intent Verification"],
+)
+async def verify_tool_intent(payload: IntentVerificationApiRequest):
+    """Perform deterministic intent-to-action verification for a tool call."""
+    from app.intent_verifier.engine import intent_engine
+    from app.interceptor.models import ToolCallContext
+
+    session_id = payload.session_id or f"sess-verify-{uuid.uuid4().hex[:8]}"
+    if payload.user_prompt and not intent_engine.get_active_scope(session_id):
+        intent_engine.register_user_intent(
+            session_id=session_id,
+            user_prompt=payload.user_prompt,
+            agent_id=payload.agent_id or "agentguard-agent",
+            metadata=payload.security_context,
+        )
+
+    sec_ctx = dict(payload.security_context or {})
+    if payload.user_prompt and "user_prompt" not in sec_ctx:
+        sec_ctx["user_prompt"] = payload.user_prompt
+
+    ctx = ToolCallContext(
+        agent_id=payload.agent_id or "agentguard-agent",
+        tool_name=payload.tool_name,
+        arguments=payload.arguments,
+        session_id=session_id,
+        call_id=f"call-verify-{uuid.uuid4().hex[:8]}",
+        security_context=sec_ctx,
+    )
+    result = intent_engine.verify_tool_call(ctx)
+    return result.safe_dict()
+
+
+@router.get(
+    "/agent/security/scopes",
+    summary="List authorized intent scopes",
+    tags=["Phase 3.3 – Intent Verification"],
+)
+async def list_authorized_scopes(limit: int = Query(50, ge=1, le=500)):
+    """Retrieve history of registered authorized user scopes."""
+    repo = get_repository()
+    scopes = repo.list_authorized_scopes(limit=limit)
+    return {"scopes": scopes, "total": len(scopes)}
+
+
+@router.get(
+    "/agent/security/scopes/{scope_id}",
+    summary="Get authorized intent scope details",
+    tags=["Phase 3.3 – Intent Verification"],
+)
+async def get_authorized_scope(scope_id: str):
+    """Retrieve full details of a specific authorized intent scope."""
+    repo = get_repository()
+    scope = repo.get_authorized_scope_by_id(scope_id)
+    if not scope:
+        raise HTTPException(status_code=404, detail=f"Authorized scope '{scope_id}' not found.")
+    return scope.safe_dict()
+
+
+@router.get(
+    "/agent/security/intent-logs",
+    summary="List intent verification evaluation logs",
+    tags=["Phase 3.3 – Intent Verification"],
+)
+async def list_intent_logs(
+    session_id: Optional[str] = Query(None, description="Filter by session ID"),
+    limit: int = Query(50, ge=1, le=500)
+):
+    """Retrieve captured intent verification evaluation audit logs."""
+    repo = get_repository()
+    logs = repo.list_intent_verification_logs(session_id=session_id, limit=limit)
+    return {"logs": logs, "total": len(logs)}
+
+
+@router.get(
+    "/agent/security/intent-config",
+    summary="Get intent verification configuration",
+    tags=["Phase 3.3 – Intent Verification"],
+)
+async def get_intent_config():
+    """Return runtime configuration for the intent-to-action verification engine."""
+    return {
+        "enabled": getattr(settings, "intent_verification_enabled", True),
+        "strict_mode": getattr(settings, "intent_strict_mode", True),
+        "allow_ambiguous": getattr(settings, "intent_allow_ambiguous", False),
+        "scope_cache_ttl_seconds": getattr(settings, "intent_scope_cache_ttl_seconds", 3600),
+        "deviation_risk_weight": getattr(settings, "intent_deviation_risk_weight", 35),
     }

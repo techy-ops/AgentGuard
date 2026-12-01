@@ -70,7 +70,44 @@ class PolicyEngine(BasePolicy):
                 reason=matching_policy.reason,
             )
 
-        # 2. Validate Tool Arguments
+        # 2. Intent-to-Action Verification (Phase 3.3)
+        from app.config import settings
+        if getattr(settings, "intent_verification_enabled", True):
+            try:
+                from app.intent_verifier.engine import intent_engine
+                from app.intent_verifier.models import ScopeDecision
+
+                active_scope = intent_engine.get_active_scope(context.session_id)
+                # Check intent if active scope exists, or user_prompt is present in security context
+                if active_scope is not None or (context.security_context and "user_prompt" in context.security_context):
+                    ivr = intent_engine.verify_tool_call(context)
+                    if ivr.decision == ScopeDecision.BLOCK:
+                        logger.warning(
+                            "POLICY DECISION [BLOCK: INTENT_VIOLATION] | agent='%s' | tool='%s' | violation='%s' | reason='%s'",
+                            context.agent_id,
+                            context.tool_name,
+                            ivr.violation_type.value if ivr.violation_type else "unknown",
+                            ivr.reason,
+                        )
+                        return InterceptionDecision(
+                            status=InterceptionStatus.BLOCK,
+                            reason=f"Intent-to-action verification failed: {ivr.reason}",
+                        )
+                    elif ivr.decision == ScopeDecision.REQUIRE_APPROVAL:
+                        logger.info(
+                            "POLICY DECISION [REQUIRE_APPROVAL: INTENT_AMBIGUITY] | agent='%s' | tool='%s' | reason='%s'",
+                            context.agent_id,
+                            context.tool_name,
+                            ivr.reason,
+                        )
+                        return InterceptionDecision(
+                            status=InterceptionStatus.REQUIRE_APPROVAL,
+                            reason=f"Intent-to-action requires confirmation: {ivr.reason}",
+                        )
+            except Exception as exc:
+                logger.error("Error during intent-to-action verification: %s", exc)
+
+        # 3. Validate Tool Arguments
         arg_rules = self.repository.get_argument_rules(context.tool_name)
         if arg_rules:
             violation = ArgumentValidator.validate_tool_arguments(
@@ -90,7 +127,7 @@ class PolicyEngine(BasePolicy):
                     reason=f"Argument validation failed: {violation}",
                 )
 
-        # 3. Check Sensitive Action / Approval Requirement
+        # 4. Check Sensitive Action / Approval Requirement
         if matching_policy and matching_policy.decision == PolicyDecisionType.REQUIRE_APPROVAL:
             logger.info(
                 "POLICY DECISION [REQUIRE_APPROVAL] | agent='%s' | tool='%s' | reason='%s'",
@@ -103,8 +140,7 @@ class PolicyEngine(BasePolicy):
                 reason=matching_policy.reason,
             )
 
-        # 4. Contextual Risk Assessment (Phase 2.4)
-        from app.config import settings
+        # 5. Contextual Risk Assessment (Phase 2.4)
         from app.risk_engine.engine import risk_engine
         if getattr(settings, "risk_engine_enabled", True):
             risk_assessment = risk_engine.assess(context)
@@ -133,7 +169,7 @@ class PolicyEngine(BasePolicy):
                     reason=f"Contextual risk score {risk_assessment.risk_score}/100 ({risk_assessment.risk_level.value}) mandates human approval: {risk_assessment.explanation}",
                 )
 
-        # 5. Default Allow
+        # 6. Default Allow
         reason = matching_policy.reason if matching_policy else "Authorized by default security policy."
         logger.info(
             "POLICY DECISION [ALLOW] | agent='%s' | tool='%s'",

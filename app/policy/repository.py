@@ -239,6 +239,44 @@ class PolicyRepository:
                 )
             """)
 
+            # 11. [PHASE 3.3] Authorized Intent Scopes table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS authorized_scopes (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    user_prompt TEXT NOT NULL,
+                    permitted_tools_json TEXT NOT NULL,
+                    permitted_actions_json TEXT NOT NULL,
+                    permitted_recipients_json TEXT NOT NULL,
+                    permitted_resources_json TEXT NOT NULL,
+                    data_boundaries_json TEXT NOT NULL,
+                    is_ambiguous INTEGER NOT NULL,
+                    ambiguity_reason TEXT,
+                    scope_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    metadata_json TEXT
+                )
+            """)
+
+            # 12. [PHASE 3.3] Intent-to-Action Verification Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS intent_verification_logs (
+                    id TEXT PRIMARY KEY,
+                    call_id TEXT,
+                    scope_id TEXT,
+                    session_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    violation_type TEXT,
+                    reason TEXT NOT NULL,
+                    matched_elements_json TEXT,
+                    arguments_json TEXT,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
@@ -1349,6 +1387,185 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    # =========================================================================
+    # Phase 3.3: Authorized Intent Scopes & Verification Logs
+    # =========================================================================
+
+    def _row_to_authorized_scope(self, row: sqlite3.Row) -> Any:
+        from app.intent_verifier.models import AuthorizedScope, ScopeActionType
+        actions_raw = json.loads(row["permitted_actions_json"] or "[]")
+        permitted_actions = []
+        for a in actions_raw:
+            try:
+                permitted_actions.append(ScopeActionType(a))
+            except Exception:
+                permitted_actions.append(ScopeActionType.GENERAL)
+
+        return AuthorizedScope(
+            id=row["id"],
+            session_id=row["session_id"],
+            agent_id=row["agent_id"],
+            user_prompt=row["user_prompt"],
+            permitted_tools=json.loads(row["permitted_tools_json"] or "[]"),
+            permitted_actions=permitted_actions,
+            permitted_recipients=json.loads(row["permitted_recipients_json"] or "[]"),
+            permitted_resources=json.loads(row["permitted_resources_json"] or "[]"),
+            data_boundaries=json.loads(row["data_boundaries_json"] or "{}"),
+            is_ambiguous=bool(row["is_ambiguous"]),
+            ambiguity_reason=row["ambiguity_reason"],
+            scope_hash=row["scope_hash"],
+            created_at=row["created_at"],
+            metadata=json.loads(row["metadata_json"] or "{}"),
+        )
+
+    def save_authorized_scope(self, scope: Any) -> None:
+        """Persist an authorized intent scope to the database."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO authorized_scopes (
+                    id, session_id, agent_id, user_prompt,
+                    permitted_tools_json, permitted_actions_json,
+                    permitted_recipients_json, permitted_resources_json,
+                    data_boundaries_json, is_ambiguous, ambiguity_reason,
+                    scope_hash, created_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                scope.id,
+                scope.session_id,
+                scope.agent_id,
+                scope.user_prompt,
+                json.dumps(scope.permitted_tools),
+                json.dumps([a.value if hasattr(a, "value") else str(a) for a in scope.permitted_actions]),
+                json.dumps(scope.permitted_recipients),
+                json.dumps(scope.permitted_resources),
+                json.dumps(scope.data_boundaries),
+                1 if scope.is_ambiguous else 0,
+                scope.ambiguity_reason,
+                scope.scope_hash,
+                scope.created_at,
+                json.dumps(scope.metadata or {})
+            ))
+            conn.commit()
+
+    def get_authorized_scope_by_session(self, session_id: str) -> Optional[Any]:
+        """Fetch the most recent authorized scope for a given session."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM authorized_scopes
+                WHERE session_id = ?
+                ORDER BY created_at DESC LIMIT 1
+            """, (session_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._row_to_authorized_scope(row)
+
+    def get_authorized_scope_by_id(self, scope_id: str) -> Optional[Any]:
+        """Fetch an authorized scope by unique scope ID."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM authorized_scopes WHERE id = ?", (scope_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._row_to_authorized_scope(row)
+
+    def list_authorized_scopes(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """List recent authorized intent scopes."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM authorized_scopes
+                ORDER BY created_at DESC LIMIT ?
+            """, (limit,))
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "session_id": row["session_id"],
+                    "agent_id": row["agent_id"],
+                    "user_prompt": row["user_prompt"],
+                    "permitted_tools": json.loads(row["permitted_tools_json"] or "[]"),
+                    "permitted_actions": json.loads(row["permitted_actions_json"] or "[]"),
+                    "permitted_recipients": json.loads(row["permitted_recipients_json"] or "[]"),
+                    "permitted_resources": json.loads(row["permitted_resources_json"] or "[]"),
+                    "data_boundaries": json.loads(row["data_boundaries_json"] or "{}"),
+                    "is_ambiguous": bool(row["is_ambiguous"]),
+                    "ambiguity_reason": row["ambiguity_reason"],
+                    "scope_hash": row["scope_hash"],
+                    "created_at": row["created_at"],
+                    "metadata": json.loads(row["metadata_json"] or "{}"),
+                }
+                for row in rows
+            ]
+
+    def save_intent_verification_log(
+        self,
+        result: Any,
+        arguments: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Persist an intent verification evaluation log."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO intent_verification_logs (
+                    id, call_id, scope_id, session_id, agent_id,
+                    tool_name, decision, violation_type, reason,
+                    matched_elements_json, arguments_json, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                result.id,
+                result.call_id,
+                result.scope_id,
+                result.session_id,
+                result.agent_id,
+                result.tool_name,
+                result.decision.value if hasattr(result.decision, "value") else str(result.decision),
+                result.violation_type.value if (hasattr(result.violation_type, "value") and result.violation_type) else (str(result.violation_type) if result.violation_type else None),
+                result.reason,
+                json.dumps(result.matched_scope_elements or []),
+                json.dumps(arguments or {}),
+                result.timestamp
+            ))
+            conn.commit()
+
+    def list_intent_verification_logs(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        """List recent intent verification evaluation logs."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            query = "SELECT * FROM intent_verification_logs WHERE 1=1"
+            params: List[Any] = []
+            if session_id:
+                query += " AND session_id = ?"
+                params.append(session_id)
+            query += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(limit)
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "call_id": row["call_id"],
+                    "scope_id": row["scope_id"],
+                    "session_id": row["session_id"],
+                    "agent_id": row["agent_id"],
+                    "tool_name": row["tool_name"],
+                    "decision": row["decision"],
+                    "violation_type": row["violation_type"],
+                    "reason": row["reason"],
+                    "matched_scope_elements": json.loads(row["matched_elements_json"] or "[]"),
+                    "arguments": json.loads(row["arguments_json"] or "{}"),
+                    "timestamp": row["timestamp"],
+                }
+                for row in rows
+            ]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -1363,6 +1580,8 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS contextual_risk_assessments")
             cursor.execute("DROP TABLE IF EXISTS behavioral_profiles")
             cursor.execute("DROP TABLE IF EXISTS security_assessment_reports")
+            cursor.execute("DROP TABLE IF EXISTS authorized_scopes")
+            cursor.execute("DROP TABLE IF EXISTS intent_verification_logs")
             conn.commit()
         self.init_db()
 
