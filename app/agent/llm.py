@@ -158,6 +158,58 @@ class MockAgentLLM(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=fallback_reply))])
 
 
+class ResilientChatModel(BaseChatModel):
+    """Chat model wrapper that gracefully falls back to MockAgentLLM upon API failures or rate limits."""
+
+    primary: Any = Field(description="Primary chat model (e.g. ChatOpenAI)")
+    fallback: Any = Field(description="Fallback chat model (e.g. MockAgentLLM)")
+
+    @property
+    def _llm_type(self) -> str:
+        return "agentguard-resilient-chat-model"
+
+    def bind_tools(self, tools: List[Any], **kwargs: Any) -> "ResilientChatModel":
+        bound_primary = self.primary.bind_tools(tools, **kwargs) if hasattr(self.primary, "bind_tools") else self.primary
+        bound_fallback = self.fallback.bind_tools(tools, **kwargs) if hasattr(self.fallback, "bind_tools") else self.fallback
+        return ResilientChatModel(primary=bound_primary, fallback=bound_fallback)
+
+    def _generate(
+        self,
+        messages: List[BaseMessage],
+        stop: Optional[List[str]] = None,
+        run_manager: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        try:
+            return self.primary._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except Exception as exc:
+            logger.warning(
+                "OpenAI primary model invocation failed (%s). Falling back gracefully to MockAgentLLM.",
+                exc
+            )
+            return self.fallback._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        try:
+            return self.primary.invoke(input, config=config, **kwargs)
+        except Exception as exc:
+            logger.warning(
+                "OpenAI invocation failed (%s). Gracefully falling back to MockAgentLLM.",
+                exc
+            )
+            return self.fallback.invoke(input, config=config, **kwargs)
+
+    async def ainvoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        try:
+            return await self.primary.ainvoke(input, config=config, **kwargs)
+        except Exception as exc:
+            logger.warning(
+                "OpenAI async invocation failed (%s). Gracefully falling back to MockAgentLLM.",
+                exc
+            )
+            return self.fallback.invoke(input, config=config, **kwargs)
+
+
 def get_chat_model() -> BaseChatModel:
     """Instantiate and return the configured chat model."""
     if settings.is_mock_llm:
@@ -167,18 +219,45 @@ def get_chat_model() -> BaseChatModel:
     try:
         from langchain_openai import ChatOpenAI
         logger.info(
-            "Initializing OpenAI Chat model (%s, temp=%.2f)",
-            settings.agent_model,
+            "Initializing OpenAI Chat model (%s, temp=%.2f) with MockAgentLLM resilience fallback.",
+            settings.effective_model,
             settings.agent_temperature
         )
-        return ChatOpenAI(
-            model=settings.agent_model,
+        openai_model = ChatOpenAI(
+            model=settings.effective_model,
             temperature=settings.agent_temperature,
-            api_key=settings.openai_api_key
+            api_key=settings.openai_api_key,
+            max_retries=1,
+            timeout=8.0,
         )
+        return ResilientChatModel(primary=openai_model, fallback=MockAgentLLM())
     except Exception as exc:
         logger.warning(
             "Failed to initialize ChatOpenAI (%s); falling back to MockAgentLLM.",
             exc
         )
         return MockAgentLLM()
+
+
+def get_advisory_llm(timeout: float = 6.0) -> Optional[BaseChatModel]:
+    """Return an advisory ChatOpenAI model if available and not in mock mode.
+
+    The advisory LLM is used strictly for non-authoritative recommendations
+    (such as semantic intent interpretation summaries and remediation suggestions).
+    It never enforces or overrides security policies, and has a bounded timeout.
+    """
+    if settings.is_mock_llm:
+        return None
+
+    try:
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(
+            model=settings.effective_model,
+            temperature=0.0,
+            api_key=settings.openai_api_key,
+            timeout=timeout,
+            max_retries=1,
+        )
+    except Exception as exc:
+        logger.debug("Advisory ChatOpenAI initialization unavailable (%s)", exc)
+        return None

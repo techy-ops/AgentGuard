@@ -33,11 +33,16 @@ class PolicyEngine(BasePolicy):
         Decision Pipeline:
         1. Agent Tool Authorization: Is this agent allowed to call this tool?
            - If decision is BLOCK -> return BLOCK immediately.
-        2. Argument Validation: Do inputs conform to deterministic safety rules?
+        2. Intent-to-Action Verification (Phase 3.3): Does this call match the user's intent?
+           - If BLOCK -> return BLOCK.
+           - If REQUIRE_APPROVAL -> return REQUIRE_APPROVAL.
+        3. Argument Validation: Do inputs conform to deterministic safety rules?
            - If invalid -> return BLOCK with explicit violation reason.
-        3. Sensitive Action Gating: Does this tool require human operator approval?
+        4. Sensitive Action Gating: Does this tool require human operator approval?
            - If decision is REQUIRE_APPROVAL -> return REQUIRE_APPROVAL.
-        4. Authorization: If all checks pass -> return ALLOW.
+        5. Contextual Risk Assessment (Phase 2.4): Is overall risk acceptable?
+           - BLOCK or REQUIRE_APPROVAL based on score thresholds.
+        6. Default ALLOW if all checks pass.
 
         Args:
             context: Captured tool call details (agent_id, session_id, tool_name, arguments).

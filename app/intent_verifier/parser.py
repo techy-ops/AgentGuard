@@ -175,6 +175,12 @@ class IntentScopeParser:
             "allow_external_send": bool(permitted_recipients),
         }
 
+        merged_metadata = dict(advisory_metadata or {})
+        if "advisory_intent" not in merged_metadata and prompt:
+            advisory = self._extract_advisory_intent(prompt)
+            if advisory:
+                merged_metadata["advisory_intent"] = advisory
+
         scope = AuthorizedScope(
             session_id=session_id,
             agent_id=agent_id,
@@ -186,7 +192,7 @@ class IntentScopeParser:
             data_boundaries=data_boundaries,
             is_ambiguous=is_ambiguous,
             ambiguity_reason=ambiguity_reason,
-            metadata=advisory_metadata or {},
+            metadata=merged_metadata,
         )
 
         logger.info(
@@ -194,6 +200,59 @@ class IntentScopeParser:
             scope.id, scope.session_id, scope.permitted_tools, scope.permitted_recipients, scope.is_ambiguous
         )
         return scope
+
+    def _extract_advisory_intent(self, prompt: str) -> Optional[Dict[str, Any]]:
+        """Extract advisory intent interpretation using OpenAI if available.
+
+        This extraction is strictly advisory and informational. It NEVER expands
+        or overrides deterministic scope permissions or boundaries. Input is
+        redacted of sensitive information before external dispatch.
+        """
+        from app.config import settings
+        from app.agent.llm import get_advisory_llm
+        from app.sensitive_detector.detector import sensitive_detector
+        import json
+
+        if settings.is_mock_llm:
+            return None
+
+        llm = get_advisory_llm(timeout=5.0)
+        if llm is None:
+            return None
+
+        # Redact credentials and PII prior to external transmission
+        sanitized_prompt = sensitive_detector.mask_text(prompt)
+
+        system_msg = (
+            "You are an advisory security assistant for AgentGuard. "
+            "Analyze the sanitized user prompt and return a valid JSON object with keys: "
+            "'goal_summary' (short summary), 'intent_category' (e.g. search, email, read_file, unknown), "
+            "and 'risk_advisory' (short note on potential ambiguity or security concerns). "
+            "Return JSON only."
+        )
+
+        try:
+            from langchain_core.messages import SystemMessage, HumanMessage
+            response = llm.invoke([
+                SystemMessage(content=system_msg),
+                HumanMessage(content=sanitized_prompt),
+            ])
+            raw_content = response.content if hasattr(response, "content") else str(response)
+            cleaned = raw_content.strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+                cleaned = re.sub(r"\s*```$", "", cleaned)
+            parsed = json.loads(cleaned)
+            return {
+                "source": "openai_advisory",
+                "model": settings.effective_model,
+                "goal_summary": str(parsed.get("goal_summary", "")),
+                "intent_category": str(parsed.get("intent_category", "")),
+                "risk_advisory": str(parsed.get("risk_advisory", "")),
+            }
+        except Exception as exc:
+            logger.debug("Advisory intent interpretation skipped or failed: %s", exc)
+            return None
 
 
 # Global singleton

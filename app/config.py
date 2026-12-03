@@ -22,6 +22,7 @@ class Settings(BaseSettings):
 
     # LLM Settings
     openai_api_key: Optional[str] = None
+    openai_model: Optional[str] = None
     agent_model: str = "gpt-4o-mini"
     agent_temperature: float = 0.0
     mock_llm_mode: bool = False
@@ -71,6 +72,27 @@ class Settings(BaseSettings):
     intent_allow_ambiguous: bool = False          # Ambiguous intent mandates REQUIRE_APPROVAL
     intent_scope_cache_ttl_seconds: int = 3600    # Session scope persistence TTL
     intent_deviation_risk_weight: int = 35        # Risk delta contributed to risk engine on scope deviation
+    intent_verification_strict_mode: Optional[bool] = None
+
+    # [PHASE 3.4] Unified Security Orchestration Settings
+    orchestration_enabled: bool = True
+    enriched_approvals_enabled: bool = True
+    approval_expiry_seconds: int = 300
+    revalidation_before_execution: bool = True
+    orchestration_fail_closed: bool = True
+
+    # [PHASE 4.1] Security Monitoring API Settings
+    monitoring_api_enabled: bool = True
+    monitoring_api_key: Optional[str] = None  # If set, requires X-API-Key or Bearer token on /agent/monitoring/*
+
+    @property
+    def effective_model(self) -> str:
+        """Returns the active model name, preferring OPENAI_MODEL if configured."""
+        if self.openai_model and self.openai_model.strip():
+            return self.openai_model.strip()
+        if self.agent_model and self.agent_model.strip():
+            return self.agent_model.strip()
+        return "gpt-4o-mini"
 
     @property
     def is_mock_llm(self) -> bool:

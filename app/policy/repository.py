@@ -277,6 +277,41 @@ class PolicyRepository:
                 )
             """)
 
+            # 13. [PHASE 3.4] Enriched Approvals table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS enriched_approvals (
+                    id TEXT PRIMARY KEY,
+                    approval_id TEXT NOT NULL,
+                    risk_score INTEGER,
+                    risk_level TEXT,
+                    risk_factors_json TEXT,
+                    intent_scope_id TEXT,
+                    intent_violation_type TEXT,
+                    behavioral_anomaly_score INTEGER,
+                    red_team_findings_json TEXT,
+                    enriched_reason TEXT,
+                    one_time_auth_token TEXT,
+                    expires_at TEXT,
+                    revalidated_at TEXT,
+                    revalidation_result TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # 14. [PHASE 3.4] Revalidation Logs table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS revalidation_logs (
+                    id TEXT PRIMARY KEY,
+                    approval_id TEXT NOT NULL,
+                    passed INTEGER NOT NULL,
+                    risk_score INTEGER,
+                    risk_level TEXT,
+                    decision TEXT,
+                    reason TEXT,
+                    revalidated_at TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
 
         # Seed defaults if empty
@@ -1566,6 +1601,208 @@ class PolicyRepository:
                 for row in rows
             ]
 
+    # ------------------------------------------------------------------
+    # [PHASE 3.4] Enriched Approval Methods
+    # ------------------------------------------------------------------
+
+    def save_enriched_approval(self, enriched: Dict[str, Any]) -> None:
+        """Insert or replace an enriched approval record."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO enriched_approvals (
+                    id, approval_id, risk_score, risk_level,
+                    risk_factors_json, intent_scope_id, intent_violation_type,
+                    behavioral_anomaly_score, red_team_findings_json,
+                    enriched_reason, one_time_auth_token, expires_at,
+                    revalidated_at, revalidation_result, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                enriched.get("id"),
+                enriched.get("approval_id"),
+                enriched.get("risk_score"),
+                enriched.get("risk_level"),
+                json.dumps(enriched.get("risk_factors", [])),
+                enriched.get("intent_scope_id"),
+                enriched.get("intent_violation_type"),
+                enriched.get("behavioral_anomaly_score"),
+                json.dumps(enriched.get("red_team_findings", [])),
+                enriched.get("enriched_reason"),
+                enriched.get("one_time_auth_token"),
+                enriched.get("expires_at"),
+                enriched.get("revalidated_at"),
+                enriched.get("revalidation_result"),
+                enriched.get("created_at", datetime.now(timezone.utc).isoformat()),
+            ))
+            conn.commit()
+
+    def get_enriched_approval(self, approval_id: str) -> "Optional[Dict[str, Any]]":
+        """Load enriched approval details by approval_id."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM enriched_approvals WHERE approval_id=?",
+                (approval_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["risk_factors"] = json.loads(d.pop("risk_factors_json") or "[]")
+            d["red_team_findings"] = json.loads(d.pop("red_team_findings_json") or "[]")
+            return d
+
+    def list_enriched_approvals(self, limit: int = 50) -> "List[Dict[str, Any]]":
+        """Return list of enriched approval records."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM enriched_approvals ORDER BY created_at DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                d["risk_factors"] = json.loads(d.pop("risk_factors_json") or "[]")
+                d["red_team_findings"] = json.loads(d.pop("red_team_findings_json") or "[]")
+                result.append(d)
+            return result
+
+    def save_revalidation_log(self, log: Dict[str, Any]) -> None:
+        """Persist a pre-execution revalidation result."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO revalidation_logs (
+                    id, approval_id, passed, risk_score,
+                    risk_level, decision, reason, revalidated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                log.get("id", f"reval-{uuid.uuid4().hex[:8]}"),
+                log["approval_id"],
+                1 if log.get("passed") else 0,
+                log.get("risk_score"),
+                log.get("risk_level"),
+                log.get("decision"),
+                log.get("reason"),
+                log.get("revalidated_at", datetime.now(timezone.utc).isoformat()),
+            ))
+            conn.commit()
+
+    def list_revalidation_logs(self, approval_id: Optional[str] = None, limit: int = 50) -> "List[Dict[str, Any]]":
+        """Return revalidation log entries."""
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            if approval_id:
+                cursor.execute(
+                    "SELECT * FROM revalidation_logs WHERE approval_id=? ORDER BY revalidated_at DESC LIMIT ?",
+                    (approval_id, limit)
+                )
+            else:
+                cursor.execute(
+                    "SELECT * FROM revalidation_logs ORDER BY revalidated_at DESC LIMIT ?",
+                    (limit,)
+                )
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # [PHASE 4.1] Monitoring Read-Only Query Helper
+    # ------------------------------------------------------------------
+
+    _MONITORING_TABLE_COLUMNS = {
+        "audit_logs": frozenset({
+            "call_id", "agent_id", "session_id", "tool_name", "timestamp",
+            "decision", "execution_status", "risk_score", "risk_level", "execution_duration_ms"
+        }),
+        "prompt_security_logs": frozenset({
+            "id", "agent_id", "session_id", "threat_detected", "is_suspicious",
+            "category", "confidence_score", "timestamp"
+        }),
+        "sensitive_data_logs": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "data_type", "severity", "timestamp"
+        }),
+        "tool_response_security_logs": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "action", "is_threat", "overall_severity", "timestamp"
+        }),
+        "contextual_risk_assessments": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "risk_score", "risk_level", "decision", "timestamp"
+        }),
+        "intent_verification_logs": frozenset({
+            "id", "call_id", "scope_id", "session_id", "agent_id",
+            "tool_name", "decision", "violation_type", "timestamp"
+        }),
+        "approvals": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "status", "requested_at", "reviewed_at", "executed_at"
+        }),
+        "enriched_approvals": frozenset({
+            "id", "approval_id", "risk_score", "risk_level",
+            "intent_scope_id", "intent_violation_type", "created_at"
+        }),
+        "revalidation_logs": frozenset({
+            "id", "approval_id", "passed", "risk_score",
+            "risk_level", "decision", "revalidated_at"
+        }),
+    }
+
+    def query_monitoring_rows(
+        self,
+        table: str,
+        eq_filters: Optional[Dict[str, Any]] = None,
+        min_filters: Optional[Dict[str, Any]] = None,
+        max_filters: Optional[Dict[str, Any]] = None,
+        order_col: Optional[str] = None,
+        order_desc: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Execute a strictly allowlisted, parameterized read query for monitoring APIs."""
+        allowed_cols = self._MONITORING_TABLE_COLUMNS.get(table)
+        if allowed_cols is None:
+            raise ValueError(f"Unsupported monitoring table: {table}")
+
+        query = f"SELECT * FROM {table} WHERE 1=1"
+        params: List[Any] = []
+
+        for col, val in (eq_filters or {}).items():
+            if val is None:
+                continue
+            if col not in allowed_cols:
+                raise ValueError(f"Unsupported filter column '{col}' for table '{table}'")
+            query += f" AND {col} = ?"
+            params.append(val)
+
+        for col, val in (min_filters or {}).items():
+            if val is None:
+                continue
+            if col not in allowed_cols:
+                raise ValueError(f"Unsupported min filter column '{col}' for table '{table}'")
+            query += f" AND {col} >= ?"
+            params.append(val)
+
+        for col, val in (max_filters or {}).items():
+            if val is None:
+                continue
+            if col not in allowed_cols:
+                raise ValueError(f"Unsupported max filter column '{col}' for table '{table}'")
+            query += f" AND {col} <= ?"
+            params.append(val)
+
+        if order_col:
+            if order_col not in allowed_cols:
+                raise ValueError(f"Unsupported order column '{order_col}' for table '{table}'")
+            direction = "DESC" if order_desc else "ASC"
+            query += f" ORDER BY {order_col} {direction}"
+
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:
@@ -1582,6 +1819,8 @@ class PolicyRepository:
             cursor.execute("DROP TABLE IF EXISTS security_assessment_reports")
             cursor.execute("DROP TABLE IF EXISTS authorized_scopes")
             cursor.execute("DROP TABLE IF EXISTS intent_verification_logs")
+            cursor.execute("DROP TABLE IF EXISTS enriched_approvals")
+            cursor.execute("DROP TABLE IF EXISTS revalidation_logs")
             conn.commit()
         self.init_db()
 

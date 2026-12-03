@@ -495,7 +495,7 @@ The Intent-to-Action Verification Engine ensures that AI agents only execute too
   - `permitted_recipients`: Authorized email addresses or recipient domains.
   - `permitted_resources`: Explicit file paths, resource names, or query boundaries.
   - `data_boundaries`: Strict record limits and prohibited paths (e.g. `/etc/`, `..`).
-- **Deterministic Rules & Advisory LLM**: Intent extraction is strictly deterministic using regex and keyword parsing; any LLM suggestions are treated as advisory only. Agent reasoning, internal chain-of-thought, or tool outputs are **never** treated as user authorization.
+- **Deterministic Rules & Advisory LLM**: Intent extraction is strictly deterministic using regex and keyword parsing; any optional OpenAI advisory extraction is scrubbed of sensitive data prior to dispatch and treated as advisory metadata only. Agent reasoning, internal chain-of-thought, or tool outputs are **never** treated as user authorization.
 
 ### 2. Cryptographic Anti-Tampering Fingerprint
 - **Tamper-Evident SHA-256 Hashing**: Every `AuthorizedScope` computes a canonical hash of `session_id`, `agent_id`, `user_prompt`, and `permitted_tools`.
@@ -522,15 +522,68 @@ The Intent-to-Action Verification Engine ensures that AI agents only execute too
 
 ---
 
+## Phase 3.4 — Unified Security Orchestration Layer
+
+### 1. Unified Security Signal Aggregation
+- **Multi-Source Fusion**: Normalizes and correlates signals from Prompt Injection (2.1), Sensitive Data (2.2), Response Inspection (2.3), Contextual Risk (2.4), Behavioral DNA (3.1), Red Team (3.2), and Intent-to-Action Verification (3.3).
+- **Single Decision Pipeline**: Orchestrator executes all checks sequentially and renders `ALLOW`, `BLOCK`, or `REQUIRE_APPROVAL` with full reasoning.
+
+### 2. Enriched Human Approval Workflow
+- **Risk-Enriched Requests**: Extends approval requests with contributing risk factors, intent violation context, behavioral anomaly scores, and latest red-team findings.
+- **One-Time Authorization**: Generates cryptographically secure single-use tokens invalidated immediately upon execution.
+- **Configurable Expiry**: Approvals expire automatically after `APPROVAL_EXPIRY_SECONDS` (default: 300s), enforcing fail-closed security.
+- **Self-Approval Prevention**: Hard block (HTTP 403) prevents agents from approving their own actions.
+- **Pre-Execution Revalidation**: Live re-evaluation immediately before execution blocks actions if approval expired or risk escalated.
+
+### 3. Unified Agent Security Profile
+- Aggregates behavioral DNA baseline, red-team assessment metrics (detection rate, attack success rate, vulnerability count), and full audit history into a single agent security profile.
+
+### 4. Phase 3.4 REST API Endpoints
+- `POST /agent/security/orchestration-assess`: Run on-demand unified security evaluation.
+- `GET /agent/security/profile/{agent_id}`: Retrieve unified agent security profile.
+- `GET /agent/security/orchestration-config`: Inspect orchestration configuration and thresholds.
+- `GET /agent/approvals/{id}/enriched`: Retrieve enriched approval context.
+- `POST /agent/approvals/{id}/revalidate`: Pre-execution revalidation check.
+- `GET /agent/security/outcomes`: Audit trail of revalidations and enriched approvals.
+
+---
+
+## Phase 4.1: Security Monitoring APIs
+
+Phase 4.1 exposes AgentGuard's security intelligence across all detection, risk, approval, behavioral, and orchestration layers through consistent, paginated, filterable, and sanitized monitoring endpoints under `/agent/monitoring`:
+
+### 1. Monitoring Endpoints
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/agent/monitoring/summary` | Dashboard summary metrics: total executions, threats, blocked/allowed/approval calls, approval queue counts, risk distribution, active agents, and top tools. |
+| `GET` | `/agent/monitoring/activity` | Sanitized agent execution history with `agent_id`, `session_id`, `tool_name`, `decision`, `execution_status`, `risk_level`, `min_risk_score`, time-range, sorting, and pagination. |
+| `GET` | `/agent/monitoring/agents` | Monitored agent posture overview integrating Behavioral DNA status, latest Red-Team vulnerability counts, and execution stats. |
+| `GET` | `/agent/monitoring/events` | Unified security event & threat alert feed across `prompt_injection`, `sensitive_data`, `response_inspection`, `intent_verification`, and `revalidation` failures. |
+| `GET` | `/agent/monitoring/risk-decisions` | Risk scores and contextual policy decisions with score bounds, distribution summary, sorting, and pagination. |
+| `GET` | `/agent/monitoring/tool-calls` | Filtered view of `ALLOW`, `BLOCK`, and `REQUIRE_APPROVAL` tool calls with aggregate decision counts. |
+| `GET` | `/agent/monitoring/approvals` | Approval status and enriched audit records (secrets & one-time auth tokens stripped). |
+| `GET` | `/agent/monitoring/approvals/{approval_id}` | Full sanitized approval audit detail including risk factors and revalidation history. |
+
+### 2. Query Parameters, Validation & Access Control
+- **Time-Range Queries**: `start_time` and `end_time` accept ISO-8601 UTC timestamps (invalid formats or `start_time > end_time` return HTTP `422`).
+- **Pagination & Sorting**: Collection endpoints support `limit` (1–500), `offset` (>=0), `sort_by`, and `sort_order` (`asc` / `desc`) with standardized `pagination` metadata (`total`, `limit`, `offset`, `has_more`).
+- **Data Sanitization**: All tool arguments, prompt excerpts, reasons, summaries, and comments are scrubbed via `sensitive_detector` before returning, and `one_time_auth_token` fields are never exposed.
+- **Access Control**: Set `MONITORING_API_KEY` in `.env` to enforce `X-API-Key` or `Authorization: Bearer <token>` authentication on all `/agent/monitoring/*` routes.
+
+---
+
 ## Testing & Verification
 
-### Pytest Test Suite (219 Tests)
-Run all 219 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, assessment engine, and intent verification tests:
+### Pytest Test Suite (255 Tests)
+Run all 255 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, assessment engine, intent verification, OpenAI advisory, unified orchestration, and monitoring API tests:
 ```bash
 python -m pytest tests/ -v
 ```
 
 Test breakdown:
+- `tests/test_monitoring_api.py` (8 tests): Dashboard summary, activity filtering/sorting/pagination/redaction, agent posture, unified security events, risk decisions, approval audit sanitization, query validation, and API key access control.
+- `tests/test_openai_integration.py` (8 tests): Effective model selection, mock mode fallback, advisory intent extraction, sensitive data masking before LLM calls, graceful degradation, deterministic policy independence, and advisory remediation.
+- `tests/test_orchestrator.py` (20 tests): Multi-source signal aggregation, unified pipeline execution, enriched approvals, pre-execution revalidation, expiry handling, one-time token invalidation, self-approval prevention, agent security profiles, and REST API.
 - `tests/test_intent_verifier.py` (25 tests): User intent scope parsing, anti-tampering SHA-256 integrity, legitimate action allow, out-of-scope tool block, recipient deviation block, resource path traversal block, scope expansion argument defense, ambiguous directive approval, excessive query limits, PolicyEngine & RiskEngine integration, SQLite persistence, and REST API.
 - `tests/test_security_assessment.py` (32 tests): Models, fixtures catalog, outcome evaluator, scenario runner, metrics calculator, assessment engine, SQLite persistence, and REST endpoints.
 - `tests/test_behavioral_profiler.py` (46 tests): Feature extraction, synthetic dataset generation, profile training & persistence, anomaly detection (normal, anomalous, cold-start), risk engine integration, DB storage, and REST API.
@@ -556,5 +609,8 @@ python scripts/verify_phase3_2.py
 
 # Phase 3.3: Intent-to-Action Verification Engine Verification
 python scripts/verify_phase3_3.py
+
+# Phase 3.4: Unified Security Orchestration Verification
+python scripts/verify_phase3_4.py
 ```
 ```

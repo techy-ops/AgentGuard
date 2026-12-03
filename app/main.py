@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings, setup_logging
 from app.api.routes import router as api_router
+from app.api.monitoring import monitoring_router
 from app.agent.adapter import get_langchain_tools
 
 setup_logging()
@@ -55,6 +56,7 @@ def create_app() -> FastAPI:
 
     # Mount API routes
     app.include_router(api_router)
+    app.include_router(monitoring_router)
 
     @app.get("/", summary="Root Index")
     async def root():

@@ -894,7 +894,14 @@ async def health_check():
         "security_assessment_active": getattr(settings, "assessment_engine_enabled", True),
         "security_assessment_scenarios_count": len(__import__("app.security_assessment.fixtures", fromlist=["PREDEFINED_SCENARIOS"]).PREDEFINED_SCENARIOS),
         "intent_verification_active": getattr(settings, "intent_verification_enabled", True),
-        "intent_strict_mode": getattr(settings, "intent_strict_mode", True),
+        "intent_strict_mode": (
+            settings.intent_verification_strict_mode
+            if getattr(settings, "intent_verification_strict_mode", None) is not None
+            else getattr(settings, "intent_strict_mode", True)
+        ),
+        "orchestration_active": getattr(settings, "orchestration_enabled", True),
+        "enriched_approvals_active": getattr(settings, "enriched_approvals_enabled", True),
+        "monitoring_api_active": getattr(settings, "monitoring_api_enabled", True),
     }
 
 
@@ -1237,8 +1244,137 @@ async def get_intent_config():
     """Return runtime configuration for the intent-to-action verification engine."""
     return {
         "enabled": getattr(settings, "intent_verification_enabled", True),
-        "strict_mode": getattr(settings, "intent_strict_mode", True),
+        "strict_mode": (
+            settings.intent_verification_strict_mode
+            if getattr(settings, "intent_verification_strict_mode", None) is not None
+            else getattr(settings, "intent_strict_mode", True)
+        ),
         "allow_ambiguous": getattr(settings, "intent_allow_ambiguous", False),
         "scope_cache_ttl_seconds": getattr(settings, "intent_scope_cache_ttl_seconds", 3600),
         "deviation_risk_weight": getattr(settings, "intent_deviation_risk_weight", 35),
+    }
+
+
+# ===========================================================================
+# [PHASE 3.4] Unified Security Orchestration Endpoints
+# ===========================================================================
+
+class OrchestrationAssessRequest(BaseModel):
+    """Payload for on-demand unified security evaluation."""
+    tool_name: str = Field(..., description="Target tool name being invoked")
+    arguments: Dict[str, Any] = Field(default_factory=dict, description="Tool invocation parameters")
+    agent_id: Optional[str] = Field("agentguard-agent", description="Calling agent identity")
+    session_id: Optional[str] = Field(None, description="Session identifier")
+    call_id: Optional[str] = Field(None, description="Call identifier")
+    security_context: Optional[Dict[str, Any]] = Field(default=None, description="Optional execution context")
+
+
+@router.post(
+    "/agent/security/orchestration-assess",
+    summary="On-demand unified security orchestration evaluation",
+    tags=["Phase 3.4 – Security Orchestration"],
+)
+async def assess_orchestration(payload: OrchestrationAssessRequest):
+    """Run hypothetical tool call through unified security orchestration pipeline."""
+    from app.orchestrator.pipeline import orchestration_pipeline
+    from app.interceptor.models import ToolCallContext
+
+    session_id = payload.session_id or f"sess-assess-{uuid.uuid4().hex[:8]}"
+    call_id = payload.call_id or f"call-assess-{uuid.uuid4().hex[:8]}"
+    ctx = ToolCallContext(
+        agent_id=payload.agent_id or "agentguard-agent",
+        tool_name=payload.tool_name,
+        arguments=payload.arguments,
+        session_id=session_id,
+        call_id=call_id,
+        security_context=payload.security_context,
+    )
+    decision = orchestration_pipeline.run(ctx)
+    return decision.safe_dict()
+
+
+@router.get(
+    "/agent/security/profile/{agent_id}",
+    summary="Get unified agent security profile",
+    tags=["Phase 3.4 – Security Orchestration"],
+)
+async def get_agent_security_profile(agent_id: str):
+    """Retrieve unified security profile integrating Behavioral DNA, Red Team, and audit history."""
+    from app.orchestrator.pipeline import orchestration_pipeline
+    profile = orchestration_pipeline.get_agent_security_profile(agent_id)
+    return profile.safe_dict()
+
+
+@router.get(
+    "/agent/security/orchestration-config",
+    summary="Get unified security orchestration configuration",
+    tags=["Phase 3.4 – Security Orchestration"],
+)
+async def get_orchestration_config():
+    """Return runtime configuration for security orchestration pipeline."""
+    return {
+        "enabled": getattr(settings, "orchestration_enabled", True),
+        "enriched_approvals_enabled": getattr(settings, "enriched_approvals_enabled", True),
+        "approval_expiry_seconds": getattr(settings, "approval_expiry_seconds", 300),
+        "revalidation_before_execution": getattr(settings, "revalidation_before_execution", True),
+        "fail_closed": getattr(settings, "orchestration_fail_closed", True),
+    }
+
+
+@router.get(
+    "/agent/approvals/{approval_id}/enriched",
+    summary="Get enriched approval details",
+    tags=["Phase 3.4 – Security Orchestration"],
+)
+async def get_enriched_approval(approval_id: str):
+    """Retrieve enriched approval with risk breakdown, intent scope, and red-team findings."""
+    from app.orchestrator.approval_manager import enriched_approval_manager
+    enriched = enriched_approval_manager.get_enriched_approval(approval_id)
+    if not enriched:
+        raise HTTPException(status_code=404, detail=f"Enriched approval for '{approval_id}' not found.")
+    return enriched
+
+
+@router.post(
+    "/agent/approvals/{approval_id}/revalidate",
+    summary="Revalidate approved action before execution",
+    tags=["Phase 3.4 – Security Orchestration"],
+)
+async def revalidate_approval(approval_id: str):
+    """Trigger manual or programmatic pre-execution revalidation of an approval request."""
+    repo = get_repository()
+    req = repo.get_approval(approval_id)
+    if not req:
+        raise HTTPException(status_code=404, detail=f"Approval request '{approval_id}' not found.")
+    from app.orchestrator.approval_manager import enriched_approval_manager
+    from app.interceptor.models import ToolCallContext
+    ctx = ToolCallContext(
+        call_id=req.call_id,
+        agent_id=req.agent_id,
+        session_id=req.session_id,
+        tool_name=req.tool_name,
+        arguments=req.arguments,
+    )
+    result = enriched_approval_manager.revalidate_before_execution(approval_id, ctx)
+    return result
+
+
+@router.get(
+    "/agent/security/outcomes",
+    summary="List approval and revalidation outcomes",
+    tags=["Phase 3.4 – Security Orchestration"],
+)
+async def list_security_outcomes(
+    approval_id: Optional[str] = Query(None, description="Filter by approval ID"),
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Retrieve audit history of revalidations and enriched approval outcomes."""
+    repo = get_repository()
+    reval_logs = repo.list_revalidation_logs(approval_id=approval_id, limit=limit)
+    enriched_list = repo.list_enriched_approvals(limit=limit)
+    return {
+        "revalidation_logs": reval_logs,
+        "enriched_approvals": enriched_list,
+        "total_revalidations": len(reval_logs),
+        "total_enriched": len(enriched_list),
     }
