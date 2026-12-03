@@ -1707,6 +1707,102 @@ class PolicyRepository:
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
 
+    # ------------------------------------------------------------------
+    # [PHASE 4.1] Monitoring Read-Only Query Helper
+    # ------------------------------------------------------------------
+
+    _MONITORING_TABLE_COLUMNS = {
+        "audit_logs": frozenset({
+            "call_id", "agent_id", "session_id", "tool_name", "timestamp",
+            "decision", "execution_status", "risk_score", "risk_level", "execution_duration_ms"
+        }),
+        "prompt_security_logs": frozenset({
+            "id", "agent_id", "session_id", "threat_detected", "is_suspicious",
+            "category", "confidence_score", "timestamp"
+        }),
+        "sensitive_data_logs": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "data_type", "severity", "timestamp"
+        }),
+        "tool_response_security_logs": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "action", "is_threat", "overall_severity", "timestamp"
+        }),
+        "contextual_risk_assessments": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "risk_score", "risk_level", "decision", "timestamp"
+        }),
+        "intent_verification_logs": frozenset({
+            "id", "call_id", "scope_id", "session_id", "agent_id",
+            "tool_name", "decision", "violation_type", "timestamp"
+        }),
+        "approvals": frozenset({
+            "id", "call_id", "agent_id", "session_id", "tool_name",
+            "status", "requested_at", "reviewed_at", "executed_at"
+        }),
+        "enriched_approvals": frozenset({
+            "id", "approval_id", "risk_score", "risk_level",
+            "intent_scope_id", "intent_violation_type", "created_at"
+        }),
+        "revalidation_logs": frozenset({
+            "id", "approval_id", "passed", "risk_score",
+            "risk_level", "decision", "revalidated_at"
+        }),
+    }
+
+    def query_monitoring_rows(
+        self,
+        table: str,
+        eq_filters: Optional[Dict[str, Any]] = None,
+        min_filters: Optional[Dict[str, Any]] = None,
+        max_filters: Optional[Dict[str, Any]] = None,
+        order_col: Optional[str] = None,
+        order_desc: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Execute a strictly allowlisted, parameterized read query for monitoring APIs."""
+        allowed_cols = self._MONITORING_TABLE_COLUMNS.get(table)
+        if allowed_cols is None:
+            raise ValueError(f"Unsupported monitoring table: {table}")
+
+        query = f"SELECT * FROM {table} WHERE 1=1"
+        params: List[Any] = []
+
+        for col, val in (eq_filters or {}).items():
+            if val is None:
+                continue
+            if col not in allowed_cols:
+                raise ValueError(f"Unsupported filter column '{col}' for table '{table}'")
+            query += f" AND {col} = ?"
+            params.append(val)
+
+        for col, val in (min_filters or {}).items():
+            if val is None:
+                continue
+            if col not in allowed_cols:
+                raise ValueError(f"Unsupported min filter column '{col}' for table '{table}'")
+            query += f" AND {col} >= ?"
+            params.append(val)
+
+        for col, val in (max_filters or {}).items():
+            if val is None:
+                continue
+            if col not in allowed_cols:
+                raise ValueError(f"Unsupported max filter column '{col}' for table '{table}'")
+            query += f" AND {col} <= ?"
+            params.append(val)
+
+        if order_col:
+            if order_col not in allowed_cols:
+                raise ValueError(f"Unsupported order column '{order_col}' for table '{table}'")
+            direction = "DESC" if order_desc else "ASC"
+            query += f" ORDER BY {order_col} {direction}"
+
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
     def reset_db(self) -> None:
         """Drop tables and re-initialize with fresh defaults (for test isolation)."""
         with self._lock, self._get_connection() as conn:

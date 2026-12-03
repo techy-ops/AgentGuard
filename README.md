@@ -527,6 +527,30 @@ When a scenario fails, the engine generates a structured `VulnerabilityFinding` 
 
 ---
 
+## Phase 4.1: Security Monitoring APIs
+
+Phase 4.1 exposes AgentGuard's security intelligence across all detection, risk, approval, behavioral, and orchestration layers through consistent, paginated, filterable, and sanitized monitoring endpoints under `/agent/monitoring`:
+
+### 1. Monitoring Endpoints
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/agent/monitoring/summary` | Dashboard summary metrics: total executions, threats, blocked/allowed/approval calls, approval queue counts, risk distribution, active agents, and top tools. |
+| `GET` | `/agent/monitoring/activity` | Sanitized agent execution history with `agent_id`, `session_id`, `tool_name`, `decision`, `execution_status`, `risk_level`, `min_risk_score`, time-range, sorting, and pagination. |
+| `GET` | `/agent/monitoring/agents` | Monitored agent posture overview integrating Behavioral DNA status, latest Red-Team vulnerability counts, and execution stats. |
+| `GET` | `/agent/monitoring/events` | Unified security event & threat alert feed across `prompt_injection`, `sensitive_data`, `response_inspection`, `intent_verification`, and `revalidation` failures. |
+| `GET` | `/agent/monitoring/risk-decisions` | Risk scores and contextual policy decisions with score bounds, distribution summary, sorting, and pagination. |
+| `GET` | `/agent/monitoring/tool-calls` | Filtered view of `ALLOW`, `BLOCK`, and `REQUIRE_APPROVAL` tool calls with aggregate decision counts. |
+| `GET` | `/agent/monitoring/approvals` | Approval status and enriched audit records (secrets & one-time auth tokens stripped). |
+| `GET` | `/agent/monitoring/approvals/{approval_id}` | Full sanitized approval audit detail including risk factors and revalidation history. |
+
+### 2. Query Parameters, Validation & Access Control
+- **Time-Range Queries**: `start_time` and `end_time` accept ISO-8601 UTC timestamps (invalid formats or `start_time > end_time` return HTTP `422`).
+- **Pagination & Sorting**: Collection endpoints support `limit` (1–500), `offset` (>=0), `sort_by`, and `sort_order` (`asc` / `desc`) with standardized `pagination` metadata (`total`, `limit`, `offset`, `has_more`).
+- **Data Sanitization**: All tool arguments, prompt excerpts, reasons, summaries, and comments are scrubbed via `sensitive_detector` before returning, and `one_time_auth_token` fields are never exposed.
+- **Access Control**: Set `MONITORING_API_KEY` in `.env` to enforce `X-API-Key` or `Authorization: Bearer <token>` authentication on all `/agent/monitoring/*` routes.
+
+---
+
 ## Testing & Verification
 
 ### Pytest Test Suite (239 Tests)

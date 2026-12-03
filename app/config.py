@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     revalidation_before_execution: bool = True
     orchestration_fail_closed: bool = True
 
+    # [PHASE 4.1] Security Monitoring API Settings
+    monitoring_api_enabled: bool = True
+    monitoring_api_key: Optional[str] = None  # If set, requires X-API-Key or Bearer token on /agent/monitoring/*
+
     @property
     def effective_model(self) -> str:
         """Returns the active model name, preferring OPENAI_MODEL if configured."""

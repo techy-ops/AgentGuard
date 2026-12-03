@@ -897,6 +897,7 @@ async def health_check():
         "intent_strict_mode": getattr(settings, "intent_verification_strict_mode", getattr(settings, "intent_strict_mode", True)),
         "orchestration_active": getattr(settings, "orchestration_enabled", True),
         "enriched_approvals_active": getattr(settings, "enriched_approvals_enabled", True),
+        "monitoring_api_active": getattr(settings, "monitoring_api_enabled", True),
     }
 
 
