@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     intent_allow_ambiguous: bool = False          # Ambiguous intent mandates REQUIRE_APPROVAL
     intent_scope_cache_ttl_seconds: int = 3600    # Session scope persistence TTL
     intent_deviation_risk_weight: int = 35        # Risk delta contributed to risk engine on scope deviation
-    intent_verification_strict_mode: bool = True
+    intent_verification_strict_mode: Optional[bool] = None
 
     # [PHASE 3.4] Unified Security Orchestration Settings
     orchestration_enabled: bool = True

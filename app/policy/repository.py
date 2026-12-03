@@ -1594,7 +1594,7 @@ class PolicyRepository:
                     "decision": row["decision"],
                     "violation_type": row["violation_type"],
                     "reason": row["reason"],
-                    "matched_elements": json.loads(row["matched_elements_json"] or "[]"),
+                    "matched_scope_elements": json.loads(row["matched_elements_json"] or "[]"),
                     "arguments": json.loads(row["arguments_json"] or "{}"),
                     "timestamp": row["timestamp"],
                 }

@@ -109,8 +109,8 @@ class PolicyEngine(BasePolicy):
                             status=InterceptionStatus.REQUIRE_APPROVAL,
                             reason=f"Intent-to-action requires confirmation: {ivr.reason}",
                         )
-            except Exception as iv_exc:
-                logger.error("Intent verification check encountered error: %s", iv_exc)
+            except Exception as exc:
+                logger.error("Error during intent-to-action verification: %s", exc)
 
         # 3. Validate Tool Arguments
         arg_rules = self.repository.get_argument_rules(context.tool_name)
@@ -146,7 +146,6 @@ class PolicyEngine(BasePolicy):
             )
 
         # 5. Contextual Risk Assessment (Phase 2.4)
-        from app.config import settings
         from app.risk_engine.engine import risk_engine
         if getattr(settings, "risk_engine_enabled", True):
             risk_assessment = risk_engine.assess(context)

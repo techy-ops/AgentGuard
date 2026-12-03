@@ -894,7 +894,11 @@ async def health_check():
         "security_assessment_active": getattr(settings, "assessment_engine_enabled", True),
         "security_assessment_scenarios_count": len(__import__("app.security_assessment.fixtures", fromlist=["PREDEFINED_SCENARIOS"]).PREDEFINED_SCENARIOS),
         "intent_verification_active": getattr(settings, "intent_verification_enabled", True),
-        "intent_strict_mode": getattr(settings, "intent_verification_strict_mode", getattr(settings, "intent_strict_mode", True)),
+        "intent_strict_mode": (
+            settings.intent_verification_strict_mode
+            if getattr(settings, "intent_verification_strict_mode", None) is not None
+            else getattr(settings, "intent_strict_mode", True)
+        ),
         "orchestration_active": getattr(settings, "orchestration_enabled", True),
         "enriched_approvals_active": getattr(settings, "enriched_approvals_enabled", True),
         "monitoring_api_active": getattr(settings, "monitoring_api_enabled", True),
@@ -1240,7 +1244,11 @@ async def get_intent_config():
     """Return runtime configuration for the intent-to-action verification engine."""
     return {
         "enabled": getattr(settings, "intent_verification_enabled", True),
-        "strict_mode": getattr(settings, "intent_verification_strict_mode", getattr(settings, "intent_strict_mode", True)),
+        "strict_mode": (
+            settings.intent_verification_strict_mode
+            if getattr(settings, "intent_verification_strict_mode", None) is not None
+            else getattr(settings, "intent_strict_mode", True)
+        ),
         "allow_ambiguous": getattr(settings, "intent_allow_ambiguous", False),
         "scope_cache_ttl_seconds": getattr(settings, "intent_scope_cache_ttl_seconds", 3600),
         "deviation_risk_weight": getattr(settings, "intent_deviation_risk_weight", 35),

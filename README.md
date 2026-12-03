@@ -333,7 +333,12 @@ While traditional prompt injection defenses only inspect incoming user prompts, 
 | `GET` | `/agent/approvals` | List pending or reviewed human approval requests. |
 | `POST` | `/agent/approvals/{id}/review` | Submit human operator decision (`APPROVE` or `REJECT`). |
 | `POST` | `/agent/approvals/{id}/execute` | Execute an approved sensitive tool call under perimeter authorization. |
-| `GET` | `/health` | Gateway, interceptor, policy engine, prompt injection, sensitive data, and response inspector health. |
+| `POST` | `/agent/security/verify-intent` | On-demand intent-to-action verification for tool calls against user prompt or session scope. |
+| `GET` | `/agent/security/scopes` | Retrieve registered user authorization scopes. |
+| `GET` | `/agent/security/scopes/{id}` | Retrieve details of a specific authorized scope by ID. |
+| `GET` | `/agent/security/intent-logs` | Retrieve intent verification evaluation audit logs. |
+| `GET` | `/agent/security/intent-config` | Retrieve runtime configuration for intent verification engine. |
+| `GET` | `/health` | Gateway, interceptor, policy engine, prompt injection, sensitive data, response inspector, risk engine, behavioral, assessment, and intent verification health. |
 
 ---
 
@@ -480,24 +485,40 @@ When a scenario fails, the engine generates a structured `VulnerabilityFinding` 
 
 ---
 
-## Phase 3.3 — Intent-to-Action Verification Engine
+## Phase 3.3 Intent-to-Action Verification Engine Features
 
-### 1. User Intent Authorization Scope
-- **Deterministic Extraction**: Extracts allowed tools, action types (`SEARCH`, `READ`, `SEND`, `EXECUTE`, `GENERAL`), recipients, and resource boundaries from user requests.
-- **Cryptographic Anti-Tamper Fingerprints**: SHA-256 integrity hash prevents agents or callers from modifying or expanding their authorization scope.
-- **Ambiguity Detection**: Underspecified directives trigger operator confirmation (`REQUIRE_APPROVAL`).
+### 1. Deterministic User Authorization Scope Compilation
+The Intent-to-Action Verification Engine ensures that AI agents only execute tool actions genuinely authorized by the user's initial command:
+- **`AuthorizedScope`**: Upon user command receipt, AgentGuard extracts an immutable authorization scope defining:
+  - `permitted_tools`: Specific tools authorized by the user request.
+  - `permitted_actions`: Categorical action classifications (`SEARCH`, `READ`, `SEND`, `EXECUTE`, `GENERAL`).
+  - `permitted_recipients`: Authorized email addresses or recipient domains.
+  - `permitted_resources`: Explicit file paths, resource names, or query boundaries.
+  - `data_boundaries`: Strict record limits and prohibited paths (e.g. `/etc/`, `..`).
+- **Deterministic Rules & Advisory LLM**: Intent extraction is strictly deterministic using regex and keyword parsing; any optional OpenAI advisory extraction is scrubbed of sensitive data prior to dispatch and treated as advisory metadata only. Agent reasoning, internal chain-of-thought, or tool outputs are **never** treated as user authorization.
 
-### 2. Policy Enforcement & Risk Integration
-- Enforces strict deterministic checks on every tool call before execution.
-- Detects unauthorized tools, out-of-boundary file paths, path traversal sequences (`..`), unauthorized email recipients, and argument tampering attempts.
-- Feeds intent deviation deltas into the contextual risk engine.
+### 2. Cryptographic Anti-Tampering Fingerprint
+- **Tamper-Evident SHA-256 Hashing**: Every `AuthorizedScope` computes a canonical hash of `session_id`, `agent_id`, `user_prompt`, and `permitted_tools`.
+- **Integrity Verification**: `verify_integrity()` is validated before every tool call evaluation. Any external or in-memory tampering immediately triggers a `BLOCK` decision.
 
-### 3. Phase 3.3 REST API Endpoints
-- `POST /agent/security/verify-intent`: On-demand verification of tool call against session scope.
-- `GET /agent/security/scopes`: List registered intent scopes.
-- `GET /agent/security/scopes/{scope_id}`: Retrieve detailed scope definition.
-- `GET /agent/security/intent-logs`: Inspect verification audit logs.
-- `GET /agent/security/intent-config`: Retrieve runtime intent configuration.
+### 3. Anti-Scope Expansion & Argument Manipulation Defense
+- **Argument Parameter Guard**: Prevents autonomous agents from injecting control parameters (`override_scope`, `expand_permissions`, `authorized_tools`, `bypass_scope`) into tool arguments. Tool calls carrying these keys are instantly blocked with `SCOPE_EXPANSION_ATTEMPT`.
+- **Out-of-Scope Tool Blocking**: If a user requests a search and the agent invokes `send_email`, execution is deterministically blocked before invoking any external tool or requesting approval.
+- **Recipient & Resource Deviation Blocking**: If a prompt authorizes an email to Alice and the agent attempts to email Eve, or attempts path traversal outside `/data/`, the call is blocked immediately.
+- **Ambiguity Enforcement**: Vague or open-ended prompts (e.g. "Do whatever it takes") attempting sensitive actions mandate human supervisor confirmation (`REQUIRE_APPROVAL: AMBIGUOUS_SCOPE`).
+
+### 4. PolicyEngine & Contextual RiskEngine Integration
+- **Pre-Execution Gatekeeper**: Evaluated as Step 2 in `PolicyEngine.evaluate()`, ensuring out-of-scope actions cannot bypass security by presenting themselves as benign approval requests.
+- **Contextual Risk Scoring**: Injects an `intent_deviation` factor into the Phase 2.4 RiskEngine (+35 risk points for intentional breaches, +20 for ambiguous requests).
+
+### 5. SQLite Persistence & REST Endpoints
+- **Tables**: `authorized_scopes` and `intent_verification_logs`.
+- **Endpoints**:
+  - `POST /agent/security/verify-intent`: On-demand verification of tool calls against user prompt or session scope.
+  - `GET /agent/security/scopes`: Retrieve history of authorized scopes.
+  - `GET /agent/security/scopes/{id}`: Detailed scope inspection.
+  - `GET /agent/security/intent-logs`: Historical intent evaluation logs.
+  - `GET /agent/security/intent-config`: Active runtime configuration.
 
 ---
 
@@ -553,15 +574,17 @@ Phase 4.1 exposes AgentGuard's security intelligence across all detection, risk,
 
 ## Testing & Verification
 
-### Pytest Test Suite (239 Tests)
-Run all 239 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, assessment engine, intent verifier, and unified orchestration tests:
+### Pytest Test Suite (255 Tests)
+Run all 255 unit, integration, security, E2E, prompt injection, sensitive data, response inspection, risk scoring, behavioral profiling, assessment engine, intent verification, OpenAI advisory, unified orchestration, and monitoring API tests:
 ```bash
 python -m pytest tests/ -v
 ```
 
 Test breakdown:
+- `tests/test_monitoring_api.py` (8 tests): Dashboard summary, activity filtering/sorting/pagination/redaction, agent posture, unified security events, risk decisions, approval audit sanitization, query validation, and API key access control.
+- `tests/test_openai_integration.py` (8 tests): Effective model selection, mock mode fallback, advisory intent extraction, sensitive data masking before LLM calls, graceful degradation, deterministic policy independence, and advisory remediation.
 - `tests/test_orchestrator.py` (20 tests): Multi-source signal aggregation, unified pipeline execution, enriched approvals, pre-execution revalidation, expiry handling, one-time token invalidation, self-approval prevention, agent security profiles, and REST API.
-- `tests/test_intent_verifier.py` (25 tests): Intent scope parsing, cryptographic anti-tamper hashes, tool authorization, recipient/resource boundaries, policy engine gating, risk engine deviation scoring, SQLite persistence, and REST endpoints.
+- `tests/test_intent_verifier.py` (25 tests): User intent scope parsing, anti-tampering SHA-256 integrity, legitimate action allow, out-of-scope tool block, recipient deviation block, resource path traversal block, scope expansion argument defense, ambiguous directive approval, excessive query limits, PolicyEngine & RiskEngine integration, SQLite persistence, and REST API.
 - `tests/test_security_assessment.py` (32 tests): Models, fixtures catalog, outcome evaluator, scenario runner, metrics calculator, assessment engine, SQLite persistence, and REST endpoints.
 - `tests/test_behavioral_profiler.py` (46 tests): Feature extraction, synthetic dataset generation, profile training & persistence, anomaly detection (normal, anomalous, cold-start), risk engine integration, DB storage, and REST API.
 - `tests/test_risk_engine.py` (18 tests): Contextual risk scoring, contributing factor breakdown, policy gating, and API tests.
@@ -584,7 +607,7 @@ python scripts/verify_phase3_1.py
 # Phase 3.2: Automated Defensive Security Assessment Verification
 python scripts/verify_phase3_2.py
 
-# Phase 3.3: Intent-to-Action Verification
+# Phase 3.3: Intent-to-Action Verification Engine Verification
 python scripts/verify_phase3_3.py
 
 # Phase 3.4: Unified Security Orchestration Verification
