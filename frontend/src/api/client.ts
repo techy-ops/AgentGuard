@@ -57,7 +57,7 @@ export function setStoredApiKey(key: string): void {
   }
 }
 
-function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+function buildQuery(params: object): string {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v === undefined || v === null || v === "") continue;
