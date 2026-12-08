@@ -6,8 +6,11 @@ and sets up application lifespan logging.
 
 from contextlib import asynccontextmanager
 import logging
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import settings, setup_logging
 from app.api.routes import router as api_router
@@ -62,11 +65,38 @@ def create_app() -> FastAPI:
     async def root():
         return {
             "name": "AgentGuard Security Gateway",
-            "phase": "1.1 - Foundation & Agent Setup",
+            "phase": "4.2 - Security Dashboard & Monitoring",
             "docs_url": "/docs",
             "health_url": "/health",
-            "agent_endpoint": "/agent/run"
+            "agent_endpoint": "/agent/run",
+            "dashboard_url": "/dashboard"
         }
+
+    # Serve Phase 4.2 Security Dashboard if built assets exist
+    frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    assets_dir = frontend_dist / "assets"
+    if assets_dir.is_dir():
+        app.mount("/dashboard/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets")
+
+    @app.get("/dashboard", include_in_schema=False)
+    @app.get("/dashboard/{full_path:path}", include_in_schema=False)
+    async def serve_dashboard(full_path: str = ""):
+        index_file = frontend_dist / "index.html"
+        if not index_file.is_file():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "Dashboard assets are not built. Run 'npm run build' in frontend/."
+                },
+            )
+        if full_path:
+            candidate = (frontend_dist / full_path).resolve()
+            if (
+                candidate.is_file()
+                and frontend_dist.resolve() in candidate.parents
+            ):
+                return FileResponse(str(candidate))
+        return FileResponse(str(index_file))
 
     return app
 
