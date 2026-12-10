@@ -2,6 +2,7 @@
 
 import json
 from unittest.mock import patch
+from fastapi.testclient import TestClient
 import httpx
 import pytest
 
@@ -10,6 +11,7 @@ from agentguard_sdk import (
     AgentGuardBlockedError,
     AgentGuardClient,
     AgentGuardConfig,
+    AgentGuardConnectionError,
     AgentGuardNotFoundError,
     AgentGuardValidationError,
     AsyncAgentGuardClient,
@@ -48,10 +50,9 @@ def clean_observability_state():
 def test_correlated_traces_metrics_and_audit_logs_end_to_end():
     """Executing via Gateway propagates correlation_id & trace_id across spans, headers, and SQLite audit logs."""
     cid = "corr-e2e-phase43"
-    transport = httpx.ASGITransport(app=app)
     with AgentGuardClient(
         AgentGuardConfig(agent_id="obs-agent-01", session_id="sess-obs-01"),
-        transport=transport,
+        http_client=TestClient(app),
     ) as client:
         res = client.run(
             "Search emails for security briefing",
@@ -97,8 +98,7 @@ def test_correlated_traces_metrics_and_audit_logs_end_to_end():
 def test_telemetry_never_leaks_secrets_or_raw_payloads():
     """Raw credentials/secrets in arguments or prompts must never appear in exported spans or traces."""
     raw_secret = "sk-proj-supersecretkey1234567890abcdef"
-    transport = httpx.ASGITransport(app=app)
-    with AgentGuardClient(AgentGuardConfig(), transport=transport) as client:
+    with AgentGuardClient(AgentGuardConfig(), http_client=TestClient(app)) as client:
         # Attempt tool call containing secret through custom guarded tool
         guard_custom_tool(
             tool_name="search_emails",
@@ -154,10 +154,9 @@ def test_telemetry_exporter_modes_and_otlp_fallback():
 
 def test_sdk_approval_workflow_and_typed_exceptions():
     """Verify SDK typed exceptions, raise_on_block, policy CRUD, and approval lifecycle."""
-    transport = httpx.ASGITransport(app=app)
     with AgentGuardClient(
         AgentGuardConfig(agent_id="sdk-worker", raise_on_block=True),
-        transport=transport,
+        http_client=TestClient(app),
     ) as client:
         # 1. Blocked prompt raises AgentGuardBlockedError
         with pytest.raises(AgentGuardBlockedError) as blocked_exc:
@@ -217,18 +216,28 @@ def test_sdk_approval_workflow_and_typed_exceptions():
 
 def test_sdk_monitoring_auth_error_handling():
     """Verify SDK surfaces AgentGuardAuthError when MONITORING_API_KEY is enforced."""
-    transport = httpx.ASGITransport(app=app)
     with patch.object(settings, "monitoring_api_key", "top-secret-monitoring-key"):
-        with AgentGuardClient(AgentGuardConfig(), transport=transport) as unauth_client:
+        with AgentGuardClient(AgentGuardConfig(), http_client=TestClient(app)) as unauth_client:
             with pytest.raises(AgentGuardAuthError):
                 unauth_client.get_telemetry_summary()
 
         with AgentGuardClient(
             AgentGuardConfig(api_key="top-secret-monitoring-key"),
-            transport=transport,
+            http_client=TestClient(app),
         ) as auth_client:
             summary = auth_client.get_telemetry_summary()
             assert summary.enabled is True
+
+    # Also verify connection errors raise AgentGuardConnectionError
+    def _failing_handler(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with AgentGuardClient(
+        AgentGuardConfig(),
+        transport=httpx.MockTransport(_failing_handler),
+    ) as broken_client:
+        with pytest.raises(AgentGuardConnectionError):
+            broken_client.health()
 
 
 @pytest.mark.asyncio
