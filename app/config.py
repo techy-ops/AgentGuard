@@ -85,6 +85,13 @@ class Settings(BaseSettings):
     monitoring_api_enabled: bool = True
     monitoring_api_key: Optional[str] = None  # If set, requires X-API-Key or Bearer token on /agent/monitoring/*
 
+    # [PHASE 4.3] OpenTelemetry & Observability Settings
+    otel_enabled: bool = True
+    otel_service_name: str = "agentguard"
+    otel_exporter: str = "memory"  # memory, console, otlp, none
+    otel_otlp_endpoint: Optional[str] = None
+    otel_capture_payloads: bool = False  # Strict default: never export raw prompts/args/secrets in telemetry
+
     @property
     def effective_model(self) -> str:
         """Returns the active model name, preferring OPENAI_MODEL if configured."""

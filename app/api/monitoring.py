@@ -28,6 +28,7 @@ from app.monitoring.models import (
     ToolCallsResponse,
 )
 from app.monitoring.service import monitoring_service
+from app.telemetry import telemetry
 
 
 def verify_monitoring_access(
@@ -349,3 +350,32 @@ async def get_approval_audit_detail(approval_id: str):
             detail=f"Approval audit record '{approval_id}' not found.",
         )
     return detail
+
+
+@monitoring_router.get(
+    "/telemetry",
+    summary="Get OpenTelemetry Metrics Summary",
+    description="Retrieve aggregated runtime OpenTelemetry execution counts, latencies, and risk signal metrics.",
+)
+async def get_telemetry_summary():
+    return telemetry.get_metrics_summary()
+
+
+@monitoring_router.get(
+    "/traces",
+    summary="List Recent Sanitized OpenTelemetry Spans",
+    description="Retrieve recent in-memory OpenTelemetry spans filtered by correlation_id, session_id, or trace_id (secrets stripped).",
+)
+async def get_telemetry_traces(
+    correlation_id: Optional[str] = Query(default=None, description="Filter by correlation ID"),
+    session_id: Optional[str] = Query(default=None, description="Filter by session ID"),
+    trace_id: Optional[str] = Query(default=None, description="Filter by 32-char OTel trace ID"),
+    limit: int = Query(default=50, ge=1, le=500, description="Maximum spans to return"),
+):
+    spans = telemetry.get_finished_spans(
+        limit=limit,
+        correlation_id=correlation_id,
+        session_id=session_id,
+        trace_id=trace_id,
+    )
+    return {"items": spans, "total": len(spans)}

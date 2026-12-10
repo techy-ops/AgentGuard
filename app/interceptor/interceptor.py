@@ -25,6 +25,14 @@ from app.config import settings
 from app.sensitive_detector.detector import sensitive_detector
 from app.response_inspector.inspector import response_inspector
 from app.response_inspector.models import ResponseSecurityAction
+from app.telemetry import (
+    correlation_scope,
+    generate_correlation_id,
+    get_correlation_id,
+    get_current_trace_id,
+    safe_arg_keys,
+    telemetry,
+)
 
 logger = logging.getLogger("agentguard.interceptor")
 
@@ -103,14 +111,59 @@ class SecurityInterceptor:
             JSON string containing tool output, blocked violation, or approval requirement payload.
         """
         start_time = time.perf_counter()
+        sec_ctx_cid = (
+            context.security_context.get("correlation_id")
+            if isinstance(context.security_context, dict)
+            else None
+        )
+        effective_cid = (
+            context.correlation_id
+            or sec_ctx_cid
+            or get_correlation_id()
+            or generate_correlation_id()
+        )
+        context.correlation_id = effective_cid
 
+        with correlation_scope(
+            correlation_id=effective_cid,
+            session_id=context.session_id,
+            agent_id=context.agent_id,
+        ):
+            with telemetry.span(
+                "agentguard.tool.intercept",
+                attributes={
+                    "agentguard.call_id": context.call_id,
+                    "agentguard.agent_id": context.agent_id,
+                    "agentguard.session_id": context.session_id,
+                    "agentguard.tool_name": context.tool_name,
+                    "agentguard.arg_keys": safe_arg_keys(context.arguments),
+                    "agentguard.correlation_id": effective_cid,
+                },
+            ) as intercept_span:
+                context.trace_id = context.trace_id or get_current_trace_id()
+                return self._intercept_and_execute_inner(
+                    context=context,
+                    executor=executor,
+                    start_time=start_time,
+                    intercept_span=intercept_span,
+                )
+
+    def _intercept_and_execute_inner(
+        self,
+        context: ToolCallContext,
+        executor: Callable[[Dict[str, Any]], str],
+        start_time: float,
+        intercept_span: Any,
+    ) -> str:
+        """Internal interception execution pipeline wrapped in telemetry & correlation scope."""
         logger.info(
-            "INTERCEPTION [START] | call_id=%s | agent=%s | session=%s | tool=%s | args=%s",
+            "INTERCEPTION [START] | call_id=%s | correlation_id=%s | agent=%s | session=%s | tool=%s | arg_keys=%s",
             context.call_id,
+            context.correlation_id,
             context.agent_id,
             context.session_id,
             context.tool_name,
-            context.arguments,
+            safe_arg_keys(context.arguments),
         )
 
         # Contextual Risk Scoring Assessment (Phase 2.4)
@@ -120,11 +173,31 @@ class SecurityInterceptor:
 
         risk_assessment = None
         if getattr(settings, "risk_engine_enabled", True):
-            try:
-                risk_assessment = risk_engine.assess(context)
-                get_repository().save_risk_assessment(risk_assessment)
-            except Exception as r_exc:
-                logger.error("Failed to compute/save contextual risk assessment: %s", r_exc)
+            risk_t0 = time.perf_counter()
+            with telemetry.span(
+                "agentguard.security.risk_assess",
+                attributes={
+                    "agentguard.call_id": context.call_id,
+                    "agentguard.tool_name": context.tool_name,
+                    "agentguard.phase": "pre_execution",
+                },
+            ) as risk_span:
+                try:
+                    risk_assessment = risk_engine.assess(context)
+                    get_repository().save_risk_assessment(risk_assessment)
+                    telemetry.set_span_attributes(risk_span, {
+                        "agentguard.risk_score": risk_assessment.risk_score,
+                        "agentguard.risk_level": risk_assessment.risk_level.value,
+                        "agentguard.decision": risk_assessment.decision,
+                    })
+                    telemetry.record_security_eval(
+                        "risk_assess",
+                        (time.perf_counter() - risk_t0) * 1000.0,
+                        risk_assessment.decision,
+                    )
+                except Exception as r_exc:
+                    logger.error("Failed to compute/save contextual risk assessment: %s", r_exc)
+                    telemetry.record_error("risk_engine", context.tool_name)
 
         curr_risk_score = risk_assessment.risk_score if risk_assessment else None
         curr_risk_level = risk_assessment.risk_level.value if risk_assessment else None
@@ -134,12 +207,27 @@ class SecurityInterceptor:
         from app.sensitive_detector.detector import sensitive_detector
 
         if getattr(settings, "sensitive_data_detection_enabled", True):
-            detection_result = sensitive_detector.scan_arguments(context.arguments)
+            sen_t0 = time.perf_counter()
+            with telemetry.span(
+                "agentguard.security.sensitive_data",
+                attributes={"agentguard.call_id": context.call_id, "agentguard.tool_name": context.tool_name},
+            ) as sen_span:
+                detection_result = sensitive_detector.scan_arguments(context.arguments)
+                telemetry.set_span_attributes(sen_span, {
+                    "agentguard.threat_detected": detection_result.threat_detected,
+                    "agentguard.matches_count": len(detection_result.matches),
+                })
+                telemetry.record_security_eval(
+                    "sensitive_data",
+                    (time.perf_counter() - sen_t0) * 1000.0,
+                    "BLOCK" if detection_result.threat_detected else "ALLOW",
+                )
             if detection_result.threat_detected:
                 elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 logger.warning(
-                    "INTERCEPTION [SENSITIVE_DATA_BLOCK] | call_id=%s | tool=%s | max_sev=%s | reason=%s",
+                    "INTERCEPTION [SENSITIVE_DATA_BLOCK] | call_id=%s | correlation_id=%s | tool=%s | max_sev=%s | reason=%s",
                     context.call_id,
+                    context.correlation_id,
                     context.tool_name,
                     detection_result.overall_severity.value if detection_result.overall_severity else "high",
                     detection_result.explanation,
@@ -160,13 +248,30 @@ class SecurityInterceptor:
                     risk_score=curr_risk_score,
                     risk_level=curr_risk_level,
                     risk_explanation=curr_risk_explanation,
+                    correlation_id=context.correlation_id,
+                    trace_id=context.trace_id,
                 ))
                 get_repository().save_sensitive_log(detection_result, context)
+                telemetry.set_span_attributes(intercept_span, {
+                    "agentguard.decision": "BLOCK",
+                    "agentguard.execution_status": "BLOCKED",
+                })
+                telemetry.record_tool_call(
+                    tool_name=context.tool_name,
+                    decision="BLOCK",
+                    execution_status="BLOCKED",
+                    agent_id=context.agent_id,
+                    duration_ms=elapsed_ms,
+                    risk_score=curr_risk_score,
+                    risk_level=curr_risk_level,
+                    reason_category="sensitive_data",
+                )
                 return json.dumps({
                     "status": "blocked",
                     "error": "SENSITIVE_DATA_DETECTED",
                     "reason": detection_result.explanation or "Sensitive data detected in tool arguments.",
                     "call_id": context.call_id,
+                    "correlation_id": context.correlation_id,
                     "tool_name": context.tool_name,
                     "matches": [m.safe_dict() for m in detection_result.matches],
                 }, indent=2)
@@ -185,18 +290,29 @@ class SecurityInterceptor:
             status=InterceptionStatus.ALLOW,
             reason="Authorized by default policy"
         )
+        pol_t0 = time.perf_counter()
         try:
-            for policy in self._policies:
-                pol_decision = policy.evaluate(context)
-                decision = pol_decision
-                if pol_decision.status in (
-                    InterceptionStatus.BLOCK,
-                    InterceptionStatus.REQUIRE_APPROVAL,
-                    InterceptionStatus.ERROR
-                ):
-                    break
-                elif pol_decision.modified_arguments:
-                    context.arguments = pol_decision.modified_arguments
+            with telemetry.span(
+                "agentguard.security.policy_eval",
+                attributes={"agentguard.call_id": context.call_id, "agentguard.tool_name": context.tool_name},
+            ) as pol_span:
+                for policy in self._policies:
+                    pol_decision = policy.evaluate(context)
+                    decision = pol_decision
+                    if pol_decision.status in (
+                        InterceptionStatus.BLOCK,
+                        InterceptionStatus.REQUIRE_APPROVAL,
+                        InterceptionStatus.ERROR
+                    ):
+                        break
+                    elif pol_decision.modified_arguments:
+                        context.arguments = pol_decision.modified_arguments
+                telemetry.set_span_attributes(pol_span, {"agentguard.decision": decision.status.value})
+                telemetry.record_security_eval(
+                    "policy_eval",
+                    (time.perf_counter() - pol_t0) * 1000.0,
+                    decision.status.value,
+                )
         except Exception as eval_exc:
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
             logger.error(
@@ -221,12 +337,25 @@ class SecurityInterceptor:
                 risk_score=curr_risk_score,
                 risk_level=curr_risk_level,
                 risk_explanation=curr_risk_explanation,
+                correlation_id=context.correlation_id,
+                trace_id=context.trace_id,
             ))
+            telemetry.record_tool_call(
+                tool_name=context.tool_name,
+                decision="ERROR",
+                execution_status="ERROR",
+                agent_id=context.agent_id,
+                duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                reason_category="policy_error",
+            )
             return json.dumps({
                 "status": "error",
                 "error": "INTERCEPTION_EVALUATION_ERROR",
                 "message": f"Security policy evaluation failed: {str(eval_exc)}",
                 "call_id": context.call_id,
+                "correlation_id": context.correlation_id,
                 "tool_name": context.tool_name
             }, indent=2)
 
@@ -234,8 +363,9 @@ class SecurityInterceptor:
         if decision.status == InterceptionStatus.BLOCK:
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
             logger.warning(
-                "INTERCEPTION [BLOCKED] | call_id=%s | tool=%s | reason=%s",
+                "INTERCEPTION [BLOCKED] | call_id=%s | correlation_id=%s | tool=%s | reason=%s",
                 context.call_id,
+                context.correlation_id,
                 context.tool_name,
                 decision.reason
             )
@@ -254,12 +384,29 @@ class SecurityInterceptor:
                 risk_score=curr_risk_score,
                 risk_level=curr_risk_level,
                 risk_explanation=curr_risk_explanation,
+                correlation_id=context.correlation_id,
+                trace_id=context.trace_id,
             ))
+            telemetry.set_span_attributes(intercept_span, {
+                "agentguard.decision": "BLOCK",
+                "agentguard.execution_status": "BLOCKED",
+            })
+            telemetry.record_tool_call(
+                tool_name=context.tool_name,
+                decision="BLOCK",
+                execution_status="BLOCKED",
+                agent_id=context.agent_id,
+                duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                reason_category="policy_block",
+            )
             return json.dumps({
                 "status": "blocked",
                 "error": "SECURITY_POLICY_VIOLATION",
                 "reason": decision.reason or "Tool execution forbidden by security policy.",
                 "call_id": context.call_id,
+                "correlation_id": context.correlation_id,
                 "tool_name": context.tool_name
             }, indent=2)
 
@@ -269,45 +416,54 @@ class SecurityInterceptor:
             approval_id = f"appr-{uuid.uuid4().hex[:8]}"
 
             # Persist to SQLite approval queue
-            try:
-                from app.policy.repository import get_repository
-                from app.policy.models import ApprovalRequest, ApprovalStatus
-                approval_req = ApprovalRequest(
-                    id=approval_id,
-                    call_id=context.call_id,
-                    agent_id=context.agent_id,
-                    session_id=context.session_id,
-                    tool_name=context.tool_name,
-                    arguments=context.arguments,
-                    status=ApprovalStatus.PENDING,
-                    reason=decision.reason or "Sensitive action mandates human operator approval."
-                )
-                get_repository().create_approval(approval_req)
-                if getattr(settings, "enriched_approvals_enabled", True):
-                    try:
-                        from app.orchestrator.approval_manager import enriched_approval_manager
-                        red_team_findings = []
+            with telemetry.span(
+                "agentguard.approval.create",
+                attributes={
+                    "agentguard.approval_id": approval_id,
+                    "agentguard.call_id": context.call_id,
+                    "agentguard.tool_name": context.tool_name,
+                },
+            ):
+                try:
+                    from app.policy.repository import get_repository
+                    from app.policy.models import ApprovalRequest, ApprovalStatus
+                    approval_req = ApprovalRequest(
+                        id=approval_id,
+                        call_id=context.call_id,
+                        agent_id=context.agent_id,
+                        session_id=context.session_id,
+                        tool_name=context.tool_name,
+                        arguments=context.arguments,
+                        status=ApprovalStatus.PENDING,
+                        reason=decision.reason or "Sensitive action mandates human operator approval."
+                    )
+                    get_repository().create_approval(approval_req)
+                    if getattr(settings, "enriched_approvals_enabled", True):
                         try:
-                            from app.orchestrator.pipeline import orchestration_pipeline
-                            red_team_findings = orchestration_pipeline._get_red_team_findings(context.agent_id)
-                        except Exception:
-                            pass
-                        enriched_approval_manager.create_enriched_approval(
-                            approval=approval_req,
-                            risk_assessment=risk_assessment,
-                            intent_result=None,
-                            behavioral_result=None,
-                            red_team_findings=red_team_findings,
-                        )
-                    except Exception as enr_exc:
-                        logger.debug("Failed creating enriched approval record: %s", enr_exc)
-            except Exception as repo_exc:
-                logger.error("Failed to create approval request in repository: %s", repo_exc)
+                            from app.orchestrator.approval_manager import enriched_approval_manager
+                            red_team_findings = []
+                            try:
+                                from app.orchestrator.pipeline import orchestration_pipeline
+                                red_team_findings = orchestration_pipeline._get_red_team_findings(context.agent_id)
+                            except Exception:
+                                pass
+                            enriched_approval_manager.create_enriched_approval(
+                                approval=approval_req,
+                                risk_assessment=risk_assessment,
+                                intent_result=None,
+                                behavioral_result=None,
+                                red_team_findings=red_team_findings,
+                            )
+                        except Exception as enr_exc:
+                            logger.debug("Failed creating enriched approval record: %s", enr_exc)
+                except Exception as repo_exc:
+                    logger.error("Failed to create approval request in repository: %s", repo_exc)
 
             logger.warning(
-                "INTERCEPTION [REQUIRE_APPROVAL] | approval_id=%s | call_id=%s | tool=%s | reason=%s",
+                "INTERCEPTION [REQUIRE_APPROVAL] | approval_id=%s | call_id=%s | correlation_id=%s | tool=%s | reason=%s",
                 approval_id,
                 context.call_id,
+                context.correlation_id,
                 context.tool_name,
                 decision.reason
             )
@@ -327,12 +483,30 @@ class SecurityInterceptor:
                 risk_score=curr_risk_score,
                 risk_level=curr_risk_level,
                 risk_explanation=curr_risk_explanation,
+                correlation_id=context.correlation_id,
+                trace_id=context.trace_id,
             ))
+            telemetry.set_span_attributes(intercept_span, {
+                "agentguard.decision": "REQUIRE_APPROVAL",
+                "agentguard.execution_status": "PENDING_APPROVAL",
+                "agentguard.approval_id": approval_id,
+            })
+            telemetry.record_tool_call(
+                tool_name=context.tool_name,
+                decision="REQUIRE_APPROVAL",
+                execution_status="PENDING_APPROVAL",
+                agent_id=context.agent_id,
+                duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+            )
+            telemetry.record_approval_event("create", "PENDING", context.tool_name)
 
             return json.dumps({
                 "status": "requires_approval",
                 "approval_id": approval_id,
                 "call_id": context.call_id,
+                "correlation_id": context.correlation_id,
                 "agent_id": context.agent_id,
                 "session_id": context.session_id,
                 "tool_name": context.tool_name,
@@ -347,29 +521,50 @@ class SecurityInterceptor:
         # 4. Authorized execution: set authorization token and execute
         token = _interceptor_token.set(context.call_id)
         try:
-            raw_result = executor(context.arguments)
+            with telemetry.span(
+                "agentguard.tool.execute",
+                attributes={
+                    "agentguard.call_id": context.call_id,
+                    "agentguard.tool_name": context.tool_name,
+                },
+            ):
+                raw_result = executor(context.arguments)
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
             # Tool Response Security Inspection (Phase 2.3 & 2.2)
             final_result = raw_result
             is_blocked_response = False
             if getattr(settings, "response_inspection_enabled", True) and isinstance(raw_result, str):
-                insp_result = response_inspector.inspect_response(
-                    response_text=raw_result,
-                    tool_name=context.tool_name,
-                    session_id=context.session_id,
-                )
-                if insp_result.findings:
-                    get_repository().save_response_security_log(insp_result, context)
-                    final_result = response_inspector.apply_action(raw_result, insp_result)
-                    if insp_result.action == ResponseSecurityAction.BLOCK:
-                        is_blocked_response = True
-                    logger.info(
-                        "INTERCEPTION [RESPONSE_INSPECTED] | call_id=%s | tool=%s | action=%s | findings=%d",
-                        context.call_id,
-                        context.tool_name,
-                        insp_result.action.value,
-                        len(insp_result.findings),
+                resp_t0 = time.perf_counter()
+                with telemetry.span(
+                    "agentguard.security.response_inspect",
+                    attributes={"agentguard.call_id": context.call_id, "agentguard.tool_name": context.tool_name},
+                ) as resp_span:
+                    insp_result = response_inspector.inspect_response(
+                        response_text=raw_result,
+                        tool_name=context.tool_name,
+                        session_id=context.session_id,
+                    )
+                    if insp_result.findings:
+                        get_repository().save_response_security_log(insp_result, context)
+                        final_result = response_inspector.apply_action(raw_result, insp_result)
+                        if insp_result.action == ResponseSecurityAction.BLOCK:
+                            is_blocked_response = True
+                        logger.info(
+                            "INTERCEPTION [RESPONSE_INSPECTED] | call_id=%s | tool=%s | action=%s | findings=%d",
+                            context.call_id,
+                            context.tool_name,
+                            insp_result.action.value,
+                            len(insp_result.findings),
+                        )
+                    telemetry.set_span_attributes(resp_span, {
+                        "agentguard.response_action": insp_result.action.value,
+                        "agentguard.findings_count": len(insp_result.findings),
+                    })
+                    telemetry.record_security_eval(
+                        "response_inspect",
+                        (time.perf_counter() - resp_t0) * 1000.0,
+                        insp_result.action.value.upper(),
                     )
             elif getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
                 resp_detection = sensitive_detector.scan_response(raw_result, context.tool_name)
@@ -397,9 +592,10 @@ class SecurityInterceptor:
 
             exec_status = "BLOCKED" if is_blocked_response else "SUCCESS"
             logger.info(
-                "INTERCEPTION [%s] | call_id=%s | tool=%s | duration=%.2fms",
+                "INTERCEPTION [%s] | call_id=%s | correlation_id=%s | tool=%s | duration=%.2fms",
                 exec_status,
                 context.call_id,
+                context.correlation_id,
                 context.tool_name,
                 elapsed_ms
             )
@@ -422,6 +618,7 @@ class SecurityInterceptor:
                 else context.arguments
             )
 
+            final_decision = InterceptionStatus.BLOCK if is_blocked_response else InterceptionStatus.ALLOW
             audit_store.record(AuditLogRecord(
                 call_id=context.call_id,
                 agent_id=context.agent_id,
@@ -429,7 +626,7 @@ class SecurityInterceptor:
                 tool_name=context.tool_name,
                 arguments=safe_arguments,
                 timestamp=context.timestamp,
-                decision=InterceptionStatus.BLOCK if is_blocked_response else InterceptionStatus.ALLOW,
+                decision=final_decision,
                 decision_reason="Tool response blocked by security inspector" if is_blocked_response else decision.reason,
                 execution_status=exec_status,
                 output_summary=output_summary,
@@ -438,7 +635,26 @@ class SecurityInterceptor:
                 risk_score=curr_risk_score,
                 risk_level=curr_risk_level,
                 risk_explanation=curr_risk_explanation,
+                correlation_id=context.correlation_id,
+                trace_id=context.trace_id,
             ))
+            telemetry.set_span_attributes(intercept_span, {
+                "agentguard.decision": final_decision.value,
+                "agentguard.execution_status": exec_status,
+                "agentguard.duration_ms": elapsed_ms,
+                "agentguard.risk_score": curr_risk_score,
+                "agentguard.risk_level": curr_risk_level,
+            })
+            telemetry.record_tool_call(
+                tool_name=context.tool_name,
+                decision=final_decision.value,
+                execution_status=exec_status,
+                agent_id=context.agent_id,
+                duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+                reason_category="response_inspector" if is_blocked_response else None,
+            )
             return final_result
 
         except Exception as exec_exc:
@@ -466,13 +682,29 @@ class SecurityInterceptor:
                 risk_score=curr_risk_score,
                 risk_level=curr_risk_level,
                 risk_explanation=curr_risk_explanation,
+                correlation_id=context.correlation_id,
+                trace_id=context.trace_id,
             ))
+            telemetry.set_span_attributes(intercept_span, {
+                "agentguard.decision": "ALLOW",
+                "agentguard.execution_status": "FAILED",
+            })
+            telemetry.record_tool_call(
+                tool_name=context.tool_name,
+                decision="ALLOW",
+                execution_status="FAILED",
+                agent_id=context.agent_id,
+                duration_ms=elapsed_ms,
+                risk_score=curr_risk_score,
+                risk_level=curr_risk_level,
+            )
 
             return json.dumps({
                 "status": "error",
                 "error": "TOOL_EXECUTION_ERROR",
                 "message": f"Execution failed for tool '{context.tool_name}': {str(exec_exc)}",
                 "call_id": context.call_id,
+                "correlation_id": context.correlation_id,
                 "tool_name": context.tool_name
             }, indent=2)
 
@@ -509,92 +741,26 @@ class SecurityInterceptor:
         if approval.status != ApprovalStatus.APPROVED:
             raise ValueError(f"Invalid approval status '{approval.status.value}'.")
 
-        # [PHASE 3.4] Pre-execution revalidation and expiry check
-        if getattr(settings, "revalidation_before_execution", True):
-            from app.orchestrator.approval_manager import enriched_approval_manager
-            from app.interceptor.models import ToolCallContext
-            appr_ctx = ToolCallContext(
-                call_id=approval.call_id,
-                agent_id=approval.agent_id,
-                session_id=approval.session_id,
-                tool_name=approval.tool_name,
-                arguments=approval.arguments,
-            )
-            reval = enriched_approval_manager.revalidate_before_execution(approval_id, appr_ctx)
-            if not reval.get("passed", True):
-                logger.warning(
-                    "PRE-EXECUTION REVALIDATION FAILED | approval_id=%s | reason=%s",
-                    approval_id, reval.get("reason")
-                )
-                raise ValueError(f"Pre-execution revalidation failed: {reval.get('reason')}")
-
-        # Set authorized execution token
-        token = _interceptor_token.set(approval.call_id)
-        start_time = time.perf_counter()
-        logger.info(
-            "INTERCEPTION [APPROVED_EXECUTION] | approval_id=%s | tool=%s | operator=%s",
-            approval.id,
-            approval.tool_name,
-            approval.reviewer_id,
-        )
-
-        try:
-            raw_result = _execute_tool_implementation(approval.tool_name, approval.arguments)
-            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-
-            final_result = raw_result
-            if getattr(settings, "response_inspection_enabled", True) and isinstance(raw_result, str):
-                insp_result = response_inspector.inspect_response(
-                    response_text=raw_result,
-                    tool_name=approval.tool_name,
-                    session_id=approval.session_id,
-                )
-                if insp_result.findings:
-                    repo.save_response_security_log(insp_result, approval)
-                    final_result = response_inspector.apply_action(raw_result, insp_result)
-            elif getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
-                resp_detection = sensitive_detector.scan_response(raw_result, approval.tool_name)
-                if resp_detection.threat_detected:
-                    repo.save_sensitive_log(
-                        resp_detection,
-                        approval,
-                        location_override=f"response:{approval.tool_name}"
-                    )
-                    final_result = sensitive_detector.mask_text(raw_result)
-                elif resp_detection.is_suspicious:
-                    repo.save_sensitive_log(
-                        resp_detection,
-                        approval,
-                        location_override=f"response:{approval.tool_name}"
-                    )
-
-            output_summary = final_result[:200] + "..." if len(final_result) > 200 else final_result
-
-            # Mark approval as EXECUTED in SQLite
-            repo.mark_approval_executed(approval_id, output_summary)
-
-            # Invalidate one-time auth token on execution (replay defense)
-            try:
-                enr = repo.get_enriched_approval(approval_id)
-                if enr:
-                    enr["one_time_auth_token"] = None
-                    repo.save_enriched_approval(enr)
-            except Exception:
-                pass
-
-            safe_args = (
-                sensitive_detector.mask_arguments(approval.arguments)
-                if getattr(settings, "sensitive_data_detection_enabled", True)
-                else approval.arguments
-            )
-
-            # Record audit log with contextual risk
-            appr_risk_score = None
-            appr_risk_level = None
-            appr_risk_explanation = None
-            if getattr(settings, "risk_engine_enabled", True):
-                try:
-                    from app.risk_engine.engine import risk_engine
+        with correlation_scope(
+            correlation_id=get_correlation_id() or generate_correlation_id(),
+            session_id=approval.session_id,
+            agent_id=approval.agent_id,
+        ) as effective_cid:
+            with telemetry.span(
+                "agentguard.approval.execute",
+                attributes={
+                    "agentguard.approval_id": approval.id,
+                    "agentguard.call_id": approval.call_id,
+                    "agentguard.agent_id": approval.agent_id,
+                    "agentguard.session_id": approval.session_id,
+                    "agentguard.tool_name": approval.tool_name,
+                    "agentguard.correlation_id": effective_cid,
+                },
+            ):
+                appr_trace_id = get_current_trace_id()
+                # [PHASE 3.4] Pre-execution revalidation and expiry check
+                if getattr(settings, "revalidation_before_execution", True):
+                    from app.orchestrator.approval_manager import enriched_approval_manager
                     from app.interceptor.models import ToolCallContext
                     appr_ctx = ToolCallContext(
                         call_id=approval.call_id,
@@ -602,51 +768,155 @@ class SecurityInterceptor:
                         session_id=approval.session_id,
                         tool_name=approval.tool_name,
                         arguments=approval.arguments,
+                        correlation_id=effective_cid,
+                        trace_id=appr_trace_id,
                     )
-                    appr_risk = risk_engine.assess(appr_ctx, response_text=final_result)
-                    repo.save_risk_assessment(appr_risk)
-                    appr_risk_score = appr_risk.risk_score
-                    appr_risk_level = appr_risk.risk_level.value
-                    appr_risk_explanation = appr_risk.explanation
-                except Exception as r_exc:
-                    logger.debug("Failed assessing approved action risk: %s", r_exc)
+                    with telemetry.span(
+                        "agentguard.approval.revalidate",
+                        attributes={"agentguard.approval_id": approval_id},
+                    ) as reval_span:
+                        reval = enriched_approval_manager.revalidate_before_execution(approval_id, appr_ctx)
+                        telemetry.set_span_attributes(reval_span, {
+                            "agentguard.revalidation_passed": bool(reval.get("passed", True)),
+                        })
+                    if not reval.get("passed", True):
+                        logger.warning(
+                            "PRE-EXECUTION REVALIDATION FAILED | approval_id=%s | reason=%s",
+                            approval_id, reval.get("reason")
+                        )
+                        telemetry.record_approval_event("revalidate", "FAILED", approval.tool_name)
+                        raise ValueError(f"Pre-execution revalidation failed: {reval.get('reason')}")
+                    telemetry.record_approval_event("revalidate", "PASSED", approval.tool_name)
 
-            audit_store.record(AuditLogRecord(
-                call_id=approval.call_id,
-                agent_id=approval.agent_id,
-                session_id=approval.session_id,
-                tool_name=approval.tool_name,
-                arguments=safe_args,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                decision=InterceptionStatus.ALLOW,
-                decision_reason=f"Human approved by {approval.reviewer_id}: {approval.review_comment or 'Authorized'}",
-                execution_status="SUCCESS",
-                output_summary=output_summary,
-                execution_duration_ms=elapsed_ms,
-                risk_score=appr_risk_score,
-                risk_level=appr_risk_level,
-                risk_explanation=appr_risk_explanation,
-            ))
-            return final_result
+                # Set authorized execution token
+                token = _interceptor_token.set(approval.call_id)
+                start_time = time.perf_counter()
+                logger.info(
+                    "INTERCEPTION [APPROVED_EXECUTION] | approval_id=%s | correlation_id=%s | tool=%s | operator=%s",
+                    approval.id,
+                    effective_cid,
+                    approval.tool_name,
+                    approval.reviewer_id,
+                )
 
-        except Exception as exec_exc:
-            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            audit_store.record(AuditLogRecord(
-                call_id=approval.call_id,
-                agent_id=approval.agent_id,
-                session_id=approval.session_id,
-                tool_name=approval.tool_name,
-                arguments=approval.arguments,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                decision=InterceptionStatus.ALLOW,
-                decision_reason=f"Failed executing approved tool: {str(exec_exc)}",
-                execution_status="FAILED",
-                error_message=str(exec_exc),
-                execution_duration_ms=elapsed_ms
-            ))
-            raise exec_exc
-        finally:
-            _interceptor_token.reset(token)
+                try:
+                    raw_result = _execute_tool_implementation(approval.tool_name, approval.arguments)
+                    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+                    final_result = raw_result
+                    if getattr(settings, "response_inspection_enabled", True) and isinstance(raw_result, str):
+                        insp_result = response_inspector.inspect_response(
+                            response_text=raw_result,
+                            tool_name=approval.tool_name,
+                            session_id=approval.session_id,
+                        )
+                        if insp_result.findings:
+                            repo.save_response_security_log(insp_result, approval)
+                            final_result = response_inspector.apply_action(raw_result, insp_result)
+                    elif getattr(settings, "sensitive_data_detection_enabled", True) and isinstance(raw_result, str):
+                        resp_detection = sensitive_detector.scan_response(raw_result, approval.tool_name)
+                        if resp_detection.threat_detected:
+                            repo.save_sensitive_log(
+                                resp_detection,
+                                approval,
+                                location_override=f"response:{approval.tool_name}"
+                            )
+                            final_result = sensitive_detector.mask_text(raw_result)
+                        elif resp_detection.is_suspicious:
+                            repo.save_sensitive_log(
+                                resp_detection,
+                                approval,
+                                location_override=f"response:{approval.tool_name}"
+                            )
+
+                    output_summary = final_result[:200] + "..." if len(final_result) > 200 else final_result
+
+                    # Mark approval as EXECUTED in SQLite
+                    repo.mark_approval_executed(approval_id, output_summary)
+
+                    # Invalidate one-time auth token on execution (replay defense)
+                    try:
+                        enr = repo.get_enriched_approval(approval_id)
+                        if enr:
+                            enr["one_time_auth_token"] = None
+                            repo.save_enriched_approval(enr)
+                    except Exception:
+                        pass
+
+                    safe_args = (
+                        sensitive_detector.mask_arguments(approval.arguments)
+                        if getattr(settings, "sensitive_data_detection_enabled", True)
+                        else approval.arguments
+                    )
+
+                    # Record audit log with contextual risk
+                    appr_risk_score = None
+                    appr_risk_level = None
+                    appr_risk_explanation = None
+                    if getattr(settings, "risk_engine_enabled", True):
+                        try:
+                            from app.risk_engine.engine import risk_engine
+                            from app.interceptor.models import ToolCallContext
+                            appr_ctx = ToolCallContext(
+                                call_id=approval.call_id,
+                                agent_id=approval.agent_id,
+                                session_id=approval.session_id,
+                                tool_name=approval.tool_name,
+                                arguments=approval.arguments,
+                                correlation_id=effective_cid,
+                                trace_id=appr_trace_id,
+                            )
+                            appr_risk = risk_engine.assess(appr_ctx, response_text=final_result)
+                            repo.save_risk_assessment(appr_risk)
+                            appr_risk_score = appr_risk.risk_score
+                            appr_risk_level = appr_risk.risk_level.value
+                            appr_risk_explanation = appr_risk.explanation
+                        except Exception as r_exc:
+                            logger.debug("Failed assessing approved action risk: %s", r_exc)
+
+                    audit_store.record(AuditLogRecord(
+                        call_id=approval.call_id,
+                        agent_id=approval.agent_id,
+                        session_id=approval.session_id,
+                        tool_name=approval.tool_name,
+                        arguments=safe_args,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        decision=InterceptionStatus.ALLOW,
+                        decision_reason=f"Human approved by {approval.reviewer_id}: {approval.review_comment or 'Authorized'}",
+                        execution_status="SUCCESS",
+                        output_summary=output_summary,
+                        execution_duration_ms=elapsed_ms,
+                        risk_score=appr_risk_score,
+                        risk_level=appr_risk_level,
+                        risk_explanation=appr_risk_explanation,
+                        correlation_id=effective_cid,
+                        trace_id=appr_trace_id,
+                    ))
+                    telemetry.record_approval_event("execute", "EXECUTED", approval.tool_name)
+                    return final_result
+
+                except Exception as exec_exc:
+                    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    audit_store.record(AuditLogRecord(
+                        call_id=approval.call_id,
+                        agent_id=approval.agent_id,
+                        session_id=approval.session_id,
+                        tool_name=approval.tool_name,
+                        arguments=approval.arguments,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        decision=InterceptionStatus.ALLOW,
+                        decision_reason=f"Failed executing approved tool: {str(exec_exc)}",
+                        execution_status="FAILED",
+                        error_message=str(exec_exc),
+                        execution_duration_ms=elapsed_ms,
+                        correlation_id=effective_cid,
+                        trace_id=appr_trace_id,
+                    ))
+                    telemetry.record_approval_event("execute", "FAILED", approval.tool_name)
+                    telemetry.record_error("approved_execution", approval.tool_name)
+                    raise exec_exc
+                finally:
+                    _interceptor_token.reset(token)
 
     def intercept_call(
         self,
@@ -657,8 +927,15 @@ class SecurityInterceptor:
         session_id: Optional[str] = None,
         security_context: Optional[Dict[str, Any]] = None,
         call_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
     ) -> str:
         """Helper to create context and route through intercept_and_execute."""
+        ctx_cid = (
+            correlation_id
+            or (security_context.get("correlation_id") if isinstance(security_context, dict) else None)
+            or get_correlation_id()
+            or generate_correlation_id()
+        )
         ctx = ToolCallContext(
             call_id=call_id or f"call-{uuid.uuid4().hex[:12]}",
             agent_id=agent_id,
@@ -666,7 +943,9 @@ class SecurityInterceptor:
             tool_name=tool_name,
             arguments=arguments,
             timestamp=datetime.now(timezone.utc).isoformat(),
-            security_context=security_context
+            security_context=security_context,
+            correlation_id=ctx_cid,
+            trace_id=get_current_trace_id(),
         )
         return self.intercept_and_execute(context=ctx, executor=executor)
 

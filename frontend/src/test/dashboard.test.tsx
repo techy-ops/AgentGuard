@@ -1,4 +1,3 @@
-import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -578,9 +577,10 @@ describe("AgentGuard Phase 4.2 Security Dashboard", () => {
 
     // 1. Agent Activity
     await userEvent.click(screen.getByRole("button", { name: /Agent Activity/i }));
-    expect(await screen.findByText("call-101")).toBeInTheDocument();
-    await userEvent.click(screen.getByText("call-101"));
+    expect(await screen.findByText("sess-101")).toBeInTheDocument();
+    await userEvent.click(screen.getByText("sess-101"));
     expect(await screen.findByRole("dialog", { name: /Execution Record Details/i })).toBeInTheDocument();
+    expect(screen.getByText("call-101")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Close details/i }));
 
     // 2. Security Events
@@ -591,6 +591,8 @@ describe("AgentGuard Phase 4.2 Security Dashboard", () => {
     await userEvent.click(screen.getByRole("button", { name: /Tool Decisions/i }));
     expect(await screen.findByText("Authorized read-only search")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: /Contextual Risk Factors/i }));
+    expect(await screen.findByText("1 factor(s)")).toBeInTheDocument();
+    await userEvent.click(screen.getByText("1 factor(s)"));
     expect(await screen.findByText("Critical risk due to path traversal and anomaly")).toBeInTheDocument();
   });
 

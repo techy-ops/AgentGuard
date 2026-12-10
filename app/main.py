@@ -7,15 +7,23 @@ and sets up application lifespan logging.
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from opentelemetry.propagate import extract as otel_extract
+from opentelemetry.trace import SpanKind
 
 from app.config import settings, setup_logging
 from app.api.routes import router as api_router
 from app.api.monitoring import monitoring_router
 from app.agent.adapter import get_langchain_tools
+from app.telemetry import (
+    correlation_scope,
+    generate_correlation_id,
+    get_current_trace_id,
+    telemetry,
+)
 
 setup_logging()
 logger = logging.getLogger("agentguard.main")
@@ -55,7 +63,43 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Correlation-ID", "X-Trace-ID"],
     )
+
+    @app.middleware("http")
+    async def observability_correlation_middleware(request: Request, call_next):
+        """Propagate correlation IDs and OpenTelemetry trace context across HTTP requests."""
+        incoming_cid = (
+            request.headers.get("X-Correlation-ID")
+            or request.headers.get("X-Request-ID")
+            or generate_correlation_id()
+        ).strip()
+        try:
+            carrier = {k.lower(): v for k, v in request.headers.items()}
+            parent_ctx = otel_extract(carrier)
+        except Exception:
+            parent_ctx = None
+
+        with correlation_scope(correlation_id=incoming_cid):
+            with telemetry.span(
+                "agentguard.http.request",
+                attributes={
+                    "http.method": request.method,
+                    "http.route": request.url.path,
+                    "agentguard.correlation_id": incoming_cid,
+                },
+                kind=SpanKind.SERVER,
+                context=parent_ctx,
+            ) as req_span:
+                trace_id = get_current_trace_id()
+                response = await call_next(request)
+                telemetry.set_span_attributes(req_span, {
+                    "http.status_code": response.status_code,
+                })
+                response.headers["X-Correlation-ID"] = incoming_cid
+                if trace_id:
+                    response.headers["X-Trace-ID"] = trace_id
+                return response
 
     # Mount API routes
     app.include_router(api_router)
@@ -65,7 +109,7 @@ def create_app() -> FastAPI:
     async def root():
         return {
             "name": "AgentGuard Security Gateway",
-            "phase": "4.2 - Security Dashboard & Monitoring",
+            "phase": "4.3 - Observability & Developer Integration",
             "docs_url": "/docs",
             "health_url": "/health",
             "agent_endpoint": "/agent/run",

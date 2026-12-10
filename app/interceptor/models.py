@@ -30,6 +30,14 @@ class ToolCallContext(BaseModel):
         default=None,
         description="Caller identity and security metadata passed from upstream."
     )
+    correlation_id: Optional[str] = Field(
+        default=None,
+        description="End-to-end correlation ID linking HTTP requests, traces, and audit logs."
+    )
+    trace_id: Optional[str] = Field(
+        default=None,
+        description="OpenTelemetry 32-char hex trace ID for distributed tracing correlation."
+    )
 
 
 class InterceptionDecision(BaseModel):
@@ -62,3 +70,5 @@ class AuditLogRecord(BaseModel):
     risk_score: Optional[int] = Field(default=None, description="Calculated contextual risk score (0-100).")
     risk_level: Optional[str] = Field(default=None, description="Categorical risk level: LOW, MEDIUM, HIGH, CRITICAL.")
     risk_explanation: Optional[str] = Field(default=None, description="Summary explanation of the risk assessment.")
+    correlation_id: Optional[str] = Field(default=None, description="Correlated request/session correlation ID.")
+    trace_id: Optional[str] = Field(default=None, description="Correlated OpenTelemetry trace ID.")

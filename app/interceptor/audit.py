@@ -33,6 +33,10 @@ class AuditStore:
             f"tool={entry.tool_name} | decision={entry.decision.value} | status={entry.execution_status} | "
             f"duration={entry.execution_duration_ms:.2f}ms"
         )
+        if entry.correlation_id:
+            log_msg += f" | correlation_id={entry.correlation_id}"
+        if entry.trace_id:
+            log_msg += f" | trace_id={entry.trace_id}"
         if entry.decision_reason:
             log_msg += f" | reason={entry.decision_reason}"
 

@@ -97,6 +97,8 @@ class AgentActivityItem(BaseModel):
     risk_score: Optional[int] = None
     risk_level: Optional[str] = None
     risk_explanation: Optional[str] = None
+    correlation_id: Optional[str] = None
+    trace_id: Optional[str] = None
 
 
 class AgentActivityResponse(BaseModel):
