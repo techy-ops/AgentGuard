@@ -17,6 +17,13 @@ from langgraph.graph import StateGraph, START, END
 from app.agent.state import AgentState
 from app.agent.adapter import get_langchain_tools, invoke_tool
 from app.agent.llm import get_chat_model
+from app.telemetry import (
+    correlation_scope,
+    generate_correlation_id,
+    get_correlation_id,
+    get_current_trace_id,
+    telemetry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +37,16 @@ def create_agent_graph():
     def call_agent_node(state: AgentState) -> Dict[str, Any]:
         """Agent node: passes current messages to LLM with bound tools."""
         logger.debug("Entering agent node with %d messages", len(state["messages"]))
-        response = model_with_tools.invoke(state["messages"])
-        return {"messages": [response]}
+        with telemetry.span(
+            "agentguard.langgraph.agent_node",
+            attributes={
+                "agentguard.agent_id": state.get("agent_id", "agentguard-agent"),
+                "agentguard.session_id": state.get("session_id", "sess-default"),
+                "agentguard.messages_count": len(state["messages"]),
+            },
+        ):
+            response = model_with_tools.invoke(state["messages"])
+            return {"messages": [response]}
 
     def call_tools_node(state: AgentState) -> Dict[str, Any]:
         """Tools node: executes pending tool calls through the Security Interceptor gateway."""
@@ -41,34 +56,49 @@ def create_agent_graph():
         agent_id = state.get("agent_id", "agentguard-agent")
         session_id = state.get("session_id", "sess-default")
         security_ctx = state.get("security_context")
+        correlation_id = state.get("correlation_id") or get_correlation_id()
 
         if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
             logger.warning("Tools node called but no tool_calls present on last message")
             return {"messages": []}
 
-        for call in last_message.tool_calls:
-            call_id = call.get("id", f"call-{uuid.uuid4().hex[:8]}")
-            tool_name = call.get("name", "")
-            tool_args = call.get("args", {})
+        with telemetry.span(
+            "agentguard.langgraph.tools_node",
+            attributes={
+                "agentguard.agent_id": agent_id,
+                "agentguard.session_id": session_id,
+                "agentguard.tool_calls_count": len(last_message.tool_calls),
+            },
+        ):
+            for call in last_message.tool_calls:
+                call_id = call.get("id", f"call-{uuid.uuid4().hex[:8]}")
+                tool_name = call.get("name", "")
+                tool_args = call.get("args", {})
 
-            logger.info("Routing tool '%s' (call_id=%s) through Interceptor", tool_name, call_id)
-
-            result_str = invoke_tool(
-                tool_name=tool_name,
-                arguments=tool_args,
-                context=security_ctx,
-                agent_id=agent_id,
-                session_id=session_id,
-                call_id=call_id
-            )
-
-            tool_messages.append(
-                ToolMessage(
-                    content=result_str,
-                    name=tool_name,
-                    tool_call_id=call_id
+                logger.info(
+                    "Routing tool '%s' (call_id=%s, correlation_id=%s) through Interceptor",
+                    tool_name,
+                    call_id,
+                    correlation_id,
                 )
-            )
+
+                result_str = invoke_tool(
+                    tool_name=tool_name,
+                    arguments=tool_args,
+                    context=security_ctx,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    call_id=call_id,
+                    correlation_id=correlation_id,
+                )
+
+                tool_messages.append(
+                    ToolMessage(
+                        content=result_str,
+                        name=tool_name,
+                        tool_call_id=call_id
+                    )
+                )
 
         return {"messages": tool_messages}
 
@@ -116,58 +146,87 @@ async def run_agent(
     prompt: str,
     agent_id: str = "agentguard-agent",
     session_id: Optional[str] = None,
-    security_context: Optional[Dict[str, Any]] = None
+    security_context: Optional[Dict[str, Any]] = None,
+    correlation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the LangGraph agent for a user prompt and return structured execution summary."""
     active_session_id = session_id or f"sess-{uuid.uuid4().hex[:8]}"
+    effective_cid = (
+        correlation_id
+        or (security_context.get("correlation_id") if isinstance(security_context, dict) else None)
+        or get_correlation_id()
+        or generate_correlation_id()
+    )
 
     sec_ctx = dict(security_context or {})
     sec_ctx["user_prompt"] = prompt
+    sec_ctx["correlation_id"] = effective_cid
 
-    from app.config import settings
-    if getattr(settings, "intent_verification_enabled", True):
-        try:
-            from app.intent_verifier.engine import intent_engine
-            if not intent_engine.get_active_scope(active_session_id):
-                intent_engine.register_user_intent(
-                    session_id=active_session_id,
-                    user_prompt=prompt,
-                    agent_id=agent_id,
-                    metadata=sec_ctx,
-                )
-        except Exception as exc:
-            logger.warning("Error registering user intent in run_agent: %s", exc)
+    with correlation_scope(
+        correlation_id=effective_cid,
+        session_id=active_session_id,
+        agent_id=agent_id,
+    ):
+        with telemetry.span(
+            "agentguard.agent.session",
+            attributes={
+                "agentguard.agent_id": agent_id,
+                "agentguard.session_id": active_session_id,
+                "agentguard.correlation_id": effective_cid,
+            },
+        ) as session_span:
+            from app.config import settings
+            if getattr(settings, "intent_verification_enabled", True):
+                try:
+                    from app.intent_verifier.engine import intent_engine
+                    if not intent_engine.get_active_scope(active_session_id):
+                        intent_engine.register_user_intent(
+                            session_id=active_session_id,
+                            user_prompt=prompt,
+                            agent_id=agent_id,
+                            metadata=sec_ctx,
+                        )
+                except Exception as exc:
+                    logger.warning("Error registering user intent in run_agent: %s", exc)
 
-    initial_state: AgentState = {
-        "messages": [HumanMessage(content=prompt)],
-        "agent_id": agent_id,
-        "session_id": active_session_id,
-        "security_context": sec_ctx
-    }
+            initial_state: AgentState = {
+                "messages": [HumanMessage(content=prompt)],
+                "agent_id": agent_id,
+                "session_id": active_session_id,
+                "security_context": sec_ctx,
+                "correlation_id": effective_cid,
+            }
 
-    final_state = await agent_app.ainvoke(initial_state)
-    messages = final_state["messages"]
+            final_state = await agent_app.ainvoke(initial_state)
+            messages = final_state["messages"]
 
-    # Extract executed tool calls and results
-    tools_executed = []
-    for msg in messages:
-        if isinstance(msg, ToolMessage):
-            tools_executed.append({
-                "tool_name": getattr(msg, "name", "unknown"),
-                "tool_call_id": getattr(msg, "tool_call_id", None),
-                "output": msg.content
+            # Extract executed tool calls and results
+            tools_executed = []
+            for msg in messages:
+                if isinstance(msg, ToolMessage):
+                    tools_executed.append({
+                        "tool_name": getattr(msg, "name", "unknown"),
+                        "tool_call_id": getattr(msg, "tool_call_id", None),
+                        "output": msg.content
+                    })
+
+            # The last message is the agent's synthesized response
+            final_response = messages[-1].content if messages else ""
+            trace_id = get_current_trace_id()
+            telemetry.set_span_attributes(session_span, {
+                "agentguard.tools_executed_count": len(tools_executed),
+                "agentguard.total_messages": len(messages),
             })
 
-    # The last message is the agent's synthesized response
-    final_response = messages[-1].content if messages else ""
-
-    return {
-        "status": "success",
-        "agent_id": agent_id,
-        "session_id": active_session_id,
-        "prompt": prompt,
-        "response": final_response,
-        "tools_executed": tools_executed,
-        "total_messages": len(messages),
-        "messages": [parse_message_for_response(m) for m in messages]
-    }
+            return {
+                "status": "success",
+                "agent_id": agent_id,
+                "session_id": active_session_id,
+                "correlation_id": effective_cid,
+                "trace_id": trace_id,
+                "prompt": prompt,
+                "response": final_response,
+                "tools_executed": tools_executed,
+                "total_messages": len(messages),
+                "messages": [parse_message_for_response(m) for m in messages]
+            }

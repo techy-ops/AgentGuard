@@ -102,11 +102,12 @@ def invoke_tool(
     agent_id: str = "agentguard-agent",
     session_id: Optional[str] = None,
     call_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
 ) -> str:
     """Central tool execution gateway.
 
     All tool invocations pass through the SecurityInterceptor.
-    Captures: agent ID, session ID, tool name, arguments, timestamp, and call ID.
+    Captures: agent ID, session ID, tool name, arguments, timestamp, call ID, and correlation ID.
     Logs request and result, and prevents direct execution bypass.
     """
     return interceptor.intercept_call(
@@ -117,30 +118,99 @@ def invoke_tool(
         session_id=session_id,
         security_context=context,
         call_id=call_id,
+        correlation_id=correlation_id,
     )
 
 
-def get_langchain_tools() -> List[StructuredTool]:
+class GuardedToolAdapter:
+    """Context-bound adapter exposing AgentGuard-protected tools for LangChain/LangGraph."""
+
+    def __init__(
+        self,
+        agent_id: str = "agentguard-agent",
+        session_id: Optional[str] = None,
+        security_context: Optional[Dict[str, Any]] = None,
+        correlation_id: Optional[str] = None,
+    ) -> None:
+        self.agent_id = agent_id
+        self.session_id = session_id
+        self.security_context = dict(security_context) if security_context else None
+        self.correlation_id = correlation_id
+
+    def invoke(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        call_id: Optional[str] = None,
+    ) -> str:
+        """Invoke a named tool strictly through the SecurityInterceptor with bound context."""
+        return invoke_tool(
+            tool_name=tool_name,
+            arguments=arguments,
+            context=self.security_context,
+            agent_id=self.agent_id,
+            session_id=self.session_id,
+            call_id=call_id,
+            correlation_id=self.correlation_id,
+        )
+
+    def langchain_tools(self) -> List[StructuredTool]:
+        """Return LangChain StructuredTool instances bound to this adapter's context."""
+        return get_langchain_tools(
+            agent_id=self.agent_id,
+            session_id=self.session_id,
+            security_context=self.security_context,
+            correlation_id=self.correlation_id,
+        )
+
+
+def get_langchain_tools(
+    agent_id: str = "agentguard-agent",
+    session_id: Optional[str] = None,
+    security_context: Optional[Dict[str, Any]] = None,
+    correlation_id: Optional[str] = None,
+) -> List[StructuredTool]:
     """Build LangChain StructuredTool instances adapted from FastMCP definitions."""
     search_tool = StructuredTool.from_function(
         name="search_emails",
         description="Search mock emails by keyword in subject, body, sender, or tags. Returns list of matching emails.",
         args_schema=SearchEmailsInput,
-        func=lambda query, limit=5: invoke_tool("search_emails", {"query": query, "limit": limit})
+        func=lambda query, limit=5: invoke_tool(
+            "search_emails",
+            {"query": query, "limit": limit},
+            context=security_context,
+            agent_id=agent_id,
+            session_id=session_id,
+            correlation_id=correlation_id,
+        ),
     )
 
     read_file_tool = StructuredTool.from_function(
         name="read_file",
         description="Read content from a virtual file path in the synthetic filesystem (e.g. '/data/policies/security_guidelines.txt').",
         args_schema=ReadFileInput,
-        func=lambda file_path: invoke_tool("read_file", {"file_path": file_path})
+        func=lambda file_path: invoke_tool(
+            "read_file",
+            {"file_path": file_path},
+            context=security_context,
+            agent_id=agent_id,
+            session_id=session_id,
+            correlation_id=correlation_id,
+        ),
     )
 
     send_email_tool = StructuredTool.from_function(
         name="send_email",
         description="Send a synthetic email to a recipient and register it in the mock sent mailbox.",
         args_schema=SendEmailInput,
-        func=lambda to, subject, body: invoke_tool("send_email", {"to": to, "subject": subject, "body": body})
+        func=lambda to, subject, body: invoke_tool(
+            "send_email",
+            {"to": to, "subject": subject, "body": body},
+            context=security_context,
+            agent_id=agent_id,
+            session_id=session_id,
+            correlation_id=correlation_id,
+        ),
     )
 
     return [search_tool, read_file_tool, send_email_tool]
