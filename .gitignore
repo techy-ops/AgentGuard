@@ -51,6 +51,7 @@ powershell.cmd
 # Frontend dependencies
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # Operating system files
 .DS_Store
