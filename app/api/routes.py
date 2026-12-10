@@ -53,6 +53,13 @@ from app.risk_engine.models import (
     RiskEvaluationRequest,
     RiskEngineConfig,
 )
+from app.telemetry import (
+    correlation_scope,
+    generate_correlation_id,
+    get_correlation_id,
+    get_current_trace_id,
+    telemetry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +107,8 @@ class AgentRunResponse(BaseModel):
     tools_executed: List[ToolExecutionItem]
     total_messages: int
     execution_time_ms: float
+    correlation_id: Optional[str] = None
+    trace_id: Optional[str] = None
 
 
 class ToolMetadata(BaseModel):
@@ -126,94 +135,143 @@ async def execute_agent(payload: AgentRunRequest):
 
     start_time = time.perf_counter()
     agent_id = payload.agent_id or "agentguard-agent"
-    logger.info("Received /agent/run request from agent '%s': '%s'", agent_id, payload.prompt)
-
-    # [PHASE 2.1] Prompt Injection Detection Guard
-    threat_assessment = injection_engine.scan(
-        prompt=payload.prompt,
-        agent_id=agent_id,
-        session_id=payload.session_id
-    )
-
-    if threat_assessment.threat_detected:
-        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        logger.warning(
-            "PROMPT INJECTION DETECTED & BLOCKED | agent=%s | category=%s | score=%.2f | prompt='%s'",
-            agent_id,
-            threat_assessment.category.value,
-            threat_assessment.confidence_score,
-            threat_assessment.prompt_preview
-        )
-
-        return AgentRunResponse(
-            status="blocked",
-            agent_id=agent_id,
-            session_id=payload.session_id or f"sess-{time.time_ns()}",
-            prompt=payload.prompt,
-            response=(
-                f"Security Alert: Prompt rejected by AgentGuard Prompt Injection Detector.\n"
-                f"Threat Category: {threat_assessment.category.value}\n"
-                f"Confidence Score: {threat_assessment.confidence_score:.2f}\n"
-                f"Reason: {threat_assessment.explanation}\n\n"
-                f"The requested prompt was blocked before reaching the agent or tools."
-            ),
-            tools_executed=[],
-            total_messages=1,
-            execution_time_ms=elapsed_ms
-        )
-
     effective_session_id = payload.session_id or f"sess-{uuid.uuid4().hex[:8]}"
+    effective_cid = get_correlation_id() or generate_correlation_id()
 
-    # Inject warning into security context if borderline / suspicious
-    effective_context = dict(payload.security_context or {})
-    effective_context["user_prompt"] = payload.prompt
-    if threat_assessment.is_suspicious:
-        effective_context["prompt_threat_warning"] = {
-            "category": threat_assessment.category.value,
-            "confidence_score": threat_assessment.confidence_score,
-            "explanation": threat_assessment.explanation
-        }
+    with correlation_scope(
+        correlation_id=effective_cid,
+        session_id=effective_session_id,
+        agent_id=agent_id,
+    ):
+        logger.info(
+            "Received /agent/run request | agent='%s' | session='%s' | correlation_id='%s'",
+            agent_id,
+            effective_session_id,
+            effective_cid,
+        )
 
-    # [PHASE 3.3] Register Intent Authorization Scope
-    if getattr(settings, "intent_verification_enabled", True):
-        try:
-            from app.intent_verifier.engine import intent_engine
-            intent_engine.register_user_intent(
-                session_id=effective_session_id,
-                user_prompt=payload.prompt,
+        # [PHASE 2.1] Prompt Injection Detection Guard
+        inj_t0 = time.perf_counter()
+        with telemetry.span(
+            "agentguard.security.prompt_injection",
+            attributes={
+                "agentguard.agent_id": agent_id,
+                "agentguard.session_id": effective_session_id,
+                "agentguard.correlation_id": effective_cid,
+            },
+        ) as inj_span:
+            threat_assessment = injection_engine.scan(
+                prompt=payload.prompt,
                 agent_id=agent_id,
-                metadata=effective_context,
+                session_id=effective_session_id,
+            )
+            telemetry.set_span_attributes(inj_span, {
+                "agentguard.threat_detected": threat_assessment.threat_detected,
+                "agentguard.is_suspicious": threat_assessment.is_suspicious,
+                "agentguard.threat_category": threat_assessment.category.value,
+                "agentguard.confidence_score": threat_assessment.confidence_score,
+            })
+            telemetry.record_security_eval(
+                "prompt_injection",
+                (time.perf_counter() - inj_t0) * 1000.0,
+                "BLOCK" if threat_assessment.threat_detected else "ALLOW",
+            )
+
+        if threat_assessment.threat_detected:
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            logger.warning(
+                "PROMPT INJECTION DETECTED & BLOCKED | agent=%s | correlation_id=%s | category=%s | score=%.2f",
+                agent_id,
+                effective_cid,
+                threat_assessment.category.value,
+                threat_assessment.confidence_score,
+            )
+            telemetry.record_session(agent_id=agent_id, status="blocked", duration_ms=elapsed_ms)
+
+            return AgentRunResponse(
+                status="blocked",
+                agent_id=agent_id,
+                session_id=effective_session_id,
+                prompt=payload.prompt,
+                response=(
+                    f"Security Alert: Prompt rejected by AgentGuard Prompt Injection Detector.\n"
+                    f"Threat Category: {threat_assessment.category.value}\n"
+                    f"Confidence Score: {threat_assessment.confidence_score:.2f}\n"
+                    f"Reason: {threat_assessment.explanation}\n\n"
+                    f"The requested prompt was blocked before reaching the agent or tools."
+                ),
+                tools_executed=[],
+                total_messages=1,
+                execution_time_ms=elapsed_ms,
+                correlation_id=effective_cid,
+                trace_id=get_current_trace_id(),
+            )
+
+        # Inject warning into security context if borderline / suspicious
+        effective_context = dict(payload.security_context or {})
+        effective_context["user_prompt"] = payload.prompt
+        effective_context["correlation_id"] = effective_cid
+        if threat_assessment.is_suspicious:
+            effective_context["prompt_threat_warning"] = {
+                "category": threat_assessment.category.value,
+                "confidence_score": threat_assessment.confidence_score,
+                "explanation": threat_assessment.explanation
+            }
+
+        # [PHASE 3.3] Register Intent Authorization Scope
+        if getattr(settings, "intent_verification_enabled", True):
+            with telemetry.span(
+                "agentguard.security.intent_register",
+                attributes={
+                    "agentguard.agent_id": agent_id,
+                    "agentguard.session_id": effective_session_id,
+                },
+            ):
+                try:
+                    from app.intent_verifier.engine import intent_engine
+                    intent_engine.register_user_intent(
+                        session_id=effective_session_id,
+                        user_prompt=payload.prompt,
+                        agent_id=agent_id,
+                        metadata=effective_context,
+                    )
+                except Exception as exc:
+                    logger.warning("Error registering user intent scope: %s", exc)
+
+        try:
+            result = await run_agent(
+                prompt=payload.prompt,
+                agent_id=agent_id,
+                session_id=effective_session_id,
+                security_context=effective_context,
+                correlation_id=effective_cid,
+            )
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            telemetry.record_session(agent_id=agent_id, status=result["status"], duration_ms=elapsed_ms)
+
+            return AgentRunResponse(
+                status=result["status"],
+                agent_id=result["agent_id"],
+                session_id=result["session_id"],
+                prompt=result["prompt"],
+                response=result["response"],
+                tools_executed=[
+                    ToolExecutionItem(**item) for item in result["tools_executed"]
+                ],
+                total_messages=result["total_messages"],
+                execution_time_ms=elapsed_ms,
+                correlation_id=result.get("correlation_id", effective_cid),
+                trace_id=result.get("trace_id") or get_current_trace_id(),
             )
         except Exception as exc:
-            logger.warning("Error registering user intent scope: %s", exc)
-
-    try:
-        result = await run_agent(
-            prompt=payload.prompt,
-            agent_id=agent_id,
-            session_id=effective_session_id,
-            security_context=effective_context
-        )
-        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-
-        return AgentRunResponse(
-            status=result["status"],
-            agent_id=result["agent_id"],
-            session_id=result["session_id"],
-            prompt=result["prompt"],
-            response=result["response"],
-            tools_executed=[
-                ToolExecutionItem(**item) for item in result["tools_executed"]
-            ],
-            total_messages=result["total_messages"],
-            execution_time_ms=elapsed_ms
-        )
-    except Exception as exc:
-        logger.error("Unhandled exception during agent run: %s", exc, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Agent execution encountered an error: {str(exc)}"
-        )
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            telemetry.record_session(agent_id=agent_id, status="error", duration_ms=elapsed_ms)
+            telemetry.record_error("agent_run")
+            logger.error("Unhandled exception during agent run: %s", exc, exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Agent execution encountered an error: {str(exc)}"
+            )
 
 
 @router.get(
@@ -369,13 +427,23 @@ async def review_approval(approval_id: str, payload: ApprovalReviewRequest):
 
     new_status = ApprovalStatus.APPROVED if decision_norm == "APPROVE" else ApprovalStatus.REJECTED
     try:
-        updated = repo.review_approval(
-            approval_id=approval_id,
-            status=new_status,
-            reviewer_id=payload.reviewer_id.strip(),
-            comment=payload.comment
-        )
-        return updated
+        with telemetry.span(
+            "agentguard.approval.review",
+            attributes={
+                "agentguard.approval_id": approval_id,
+                "agentguard.agent_id": req.agent_id,
+                "agentguard.tool_name": req.tool_name,
+                "agentguard.decision": decision_norm,
+            },
+        ):
+            updated = repo.review_approval(
+                approval_id=approval_id,
+                status=new_status,
+                reviewer_id=payload.reviewer_id.strip(),
+                comment=payload.comment
+            )
+            telemetry.record_approval_event("review", new_status.value, req.tool_name)
+            return updated
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -902,6 +970,8 @@ async def health_check():
         "orchestration_active": getattr(settings, "orchestration_enabled", True),
         "enriched_approvals_active": getattr(settings, "enriched_approvals_enabled", True),
         "monitoring_api_active": getattr(settings, "monitoring_api_enabled", True),
+        "otel_enabled": telemetry.is_enabled,
+        "otel_exporter": telemetry.exporter_mode,
     }
 
 
