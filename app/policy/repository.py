@@ -115,7 +115,9 @@ class PolicyRepository:
                     intercepted INTEGER NOT NULL,
                     risk_score INTEGER,
                     risk_level TEXT,
-                    risk_explanation TEXT
+                    risk_explanation TEXT,
+                    correlation_id TEXT,
+                    trace_id TEXT
                 )
             """)
 
@@ -123,6 +125,8 @@ class PolicyRepository:
                 ("risk_score", "INTEGER"),
                 ("risk_level", "TEXT"),
                 ("risk_explanation", "TEXT"),
+                ("correlation_id", "TEXT"),
+                ("trace_id", "TEXT"),
             ]:
                 try:
                     cursor.execute(f"ALTER TABLE audit_logs ADD COLUMN {col} {col_def}")
@@ -706,8 +710,8 @@ class PolicyRepository:
                     call_id, agent_id, session_id, tool_name, arguments_json,
                     timestamp, decision, decision_reason, execution_status,
                     output_summary, error_message, execution_duration_ms, intercepted,
-                    risk_score, risk_level, risk_explanation
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    risk_score, risk_level, risk_explanation, correlation_id, trace_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 record.call_id,
                 record.agent_id,
@@ -725,6 +729,8 @@ class PolicyRepository:
                 record.risk_score,
                 record.risk_level,
                 record.risk_explanation,
+                record.correlation_id,
+                record.trace_id,
             ))
             conn.commit()
 
@@ -771,6 +777,8 @@ class PolicyRepository:
                     risk_score=row["risk_score"] if "risk_score" in row.keys() else None,
                     risk_level=row["risk_level"] if "risk_level" in row.keys() else None,
                     risk_explanation=row["risk_explanation"] if "risk_explanation" in row.keys() else None,
+                    correlation_id=row["correlation_id"] if "correlation_id" in row.keys() else None,
+                    trace_id=row["trace_id"] if "trace_id" in row.keys() else None,
                 )
                 for row in rows
             ]
@@ -1714,7 +1722,8 @@ class PolicyRepository:
     _MONITORING_TABLE_COLUMNS = {
         "audit_logs": frozenset({
             "call_id", "agent_id", "session_id", "tool_name", "timestamp",
-            "decision", "execution_status", "risk_score", "risk_level", "execution_duration_ms"
+            "decision", "execution_status", "risk_score", "risk_level", "execution_duration_ms",
+            "correlation_id", "trace_id"
         }),
         "prompt_security_logs": frozenset({
             "id", "agent_id", "session_id", "threat_detected", "is_suspicious",

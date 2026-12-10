@@ -205,6 +205,8 @@ def _audit_row_to_activity(row: Dict[str, Any]) -> AgentActivityItem:
         risk_score=row.get("risk_score"),
         risk_level=row.get("risk_level"),
         risk_explanation=_mask_text_safe(row.get("risk_explanation")),
+        correlation_id=row.get("correlation_id"),
+        trace_id=row.get("trace_id"),
     )
 
 
