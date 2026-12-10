@@ -126,15 +126,16 @@ class AgentGuardClient(_BaseClientMixin):
         params: Optional[Dict[str, Any]] = None,
         correlation_id: Optional[str] = None,
     ) -> Any:
-        headers = self._build_headers(correlation_id=correlation_id)
+        cid = correlation_id or self.config.correlation_id or get_correlation_id() or generate_correlation_id()
         with telemetry.span(
             f"agentguard.sdk.{method.lower()}",
             attributes={
                 "http.method": method,
                 "http.route": path,
-                "agentguard.correlation_id": headers.get("X-Correlation-ID"),
+                "agentguard.correlation_id": cid,
             },
         ):
+            headers = self._build_headers(correlation_id=cid)
             try:
                 resp = self._client.request(
                     method=method,
@@ -442,15 +443,16 @@ class AsyncAgentGuardClient(_BaseClientMixin):
         params: Optional[Dict[str, Any]] = None,
         correlation_id: Optional[str] = None,
     ) -> Any:
-        headers = self._build_headers(correlation_id=correlation_id)
+        cid = correlation_id or self.config.correlation_id or get_correlation_id() or generate_correlation_id()
         with telemetry.span(
             f"agentguard.sdk.{method.lower()}",
             attributes={
                 "http.method": method,
                 "http.route": path,
-                "agentguard.correlation_id": headers.get("X-Correlation-ID"),
+                "agentguard.correlation_id": cid,
             },
         ):
+            headers = self._build_headers(correlation_id=cid)
             try:
                 resp = await self._client.request(
                     method=method,
